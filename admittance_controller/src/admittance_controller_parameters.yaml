@@ -70,6 +70,20 @@ admittance_controller:
       default_value: 0.05,
       description: "Specifies the filter coefficient for the sensor's exponential filter."
     }
+  estimate_external_wrench_from_joint_efforts: {
+    type: bool,
+    default_value: false,
+    description: "Estimate the external TCP wrench from measured joint effort state interfaces instead of reading a force-torque sensor state interface."
+  }
+  joint_effort_wrench_estimator:
+    damping: {
+      type: double,
+      default_value: 0.01,
+      description: "Damping factor used when solving J^T F = tau for the external wrench estimate.",
+      validation: {
+        gt_eq: [0.0]
+      }
+    }
 
   control:
     frame:

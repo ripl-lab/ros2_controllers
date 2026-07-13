@@ -58,6 +58,7 @@ controller_interface::CallbackReturn AdmittanceController::on_init()
   reference_ = last_reference_;
   reference_admittance_ = last_reference_;
   joint_state_ = last_reference_;
+  joint_efforts_.assign(num_joints_, 0.0);
 
   // robot_description passed as a parameter by the controller manager
   std::string robot_description;
@@ -127,9 +128,12 @@ controller_interface::InterfaceConfiguration AdmittanceController::state_interfa
     }
   }
 
-  auto ft_interfaces = force_torque_sensor_->get_state_interface_names();
-  state_interfaces_config_names.insert(
-    state_interfaces_config_names.end(), ft_interfaces.begin(), ft_interfaces.end());
+  if (!admittance_->parameters_.estimate_external_wrench_from_joint_efforts)
+  {
+    auto ft_interfaces = force_torque_sensor_->get_state_interface_names();
+    state_interfaces_config_names.insert(
+      state_interfaces_config_names.end(), ft_interfaces.begin(), ft_interfaces.end());
+  }
 
   return {
     controller_interface::interface_configuration_type::INDIVIDUAL, state_interfaces_config_names};
@@ -278,10 +282,20 @@ controller_interface::CallbackReturn AdmittanceController::on_configure(
     admittance_->parameters_.state_interfaces, hardware_interface::HW_IF_VELOCITY);
   has_acceleration_state_interface_ = contains_interface_type(
     admittance_->parameters_.state_interfaces, hardware_interface::HW_IF_ACCELERATION);
+  has_effort_state_interface_ = contains_interface_type(
+    admittance_->parameters_.state_interfaces, hardware_interface::HW_IF_EFFORT);
 
   if (!has_position_state_interface_)
   {
     RCLCPP_ERROR(get_node()->get_logger(), "Position state interface is required.");
+    return CallbackReturn::FAILURE;
+  }
+  if (admittance_->parameters_.estimate_external_wrench_from_joint_efforts &&
+      !has_effort_state_interface_)
+  {
+    RCLCPP_ERROR(
+      get_node()->get_logger(),
+      "'effort' state interface is required when estimating wrench from joint efforts.");
     return CallbackReturn::FAILURE;
   }
 
@@ -321,8 +335,11 @@ controller_interface::CallbackReturn AdmittanceController::on_configure(
   state_publisher_->unlock();
 
   // Initialize FTS semantic semantic_component
-  force_torque_sensor_ = std::make_unique<semantic_components::ForceTorqueSensor>(
-    admittance_->parameters_.ft_sensor.name);
+  if (!admittance_->parameters_.estimate_external_wrench_from_joint_efforts)
+  {
+    force_torque_sensor_ = std::make_unique<semantic_components::ForceTorqueSensor>(
+      admittance_->parameters_.ft_sensor.name);
+  }
 
   // configure admittance rule
   if (admittance_->configure(get_node(), num_joints_) == controller_interface::return_type::ERROR)
@@ -376,8 +393,10 @@ controller_interface::CallbackReturn AdmittanceController::on_activate(
   // update parameters if any have changed
   admittance_->apply_parameters_update();
 
-  // initialize interface of the FTS semantic component
-  force_torque_sensor_->assign_loaned_state_interfaces(state_interfaces_);
+  if (force_torque_sensor_)
+  {
+    force_torque_sensor_->assign_loaned_state_interfaces(state_interfaces_);
+  }
 
   // initialize states
   read_state_from_hardware(joint_state_, ft_values_);
@@ -448,6 +467,18 @@ controller_interface::return_type AdmittanceController::update_and_write_command
 
   // get all controller inputs
   read_state_from_hardware(joint_state_, ft_values_);
+  if (admittance_->parameters_.estimate_external_wrench_from_joint_efforts)
+  {
+    if (!admittance_->estimate_wrench_from_joint_efforts(
+          joint_state_, joint_efforts_, admittance_->parameters_.ft_sensor.frame.id,
+          admittance_->parameters_.joint_effort_wrench_estimator.damping, ft_values_))
+    {
+      RCLCPP_WARN_THROTTLE(
+        get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Failed to estimate external wrench from joint efforts; using zero wrench.");
+      ft_values_ = geometry_msgs::msg::Wrench();
+    }
+  }
 
   // apply admittance control to reference to determine desired state
   admittance_->update(joint_state_, ft_values_, reference_, period, reference_admittance_);
@@ -471,8 +502,10 @@ controller_interface::CallbackReturn AdmittanceController::on_deactivate(
     return controller_interface::CallbackReturn::ERROR;
   }
 
-  // release force torque sensor interface
-  force_torque_sensor_->release_interfaces();
+  if (force_torque_sensor_)
+  {
+    force_torque_sensor_->release_interfaces();
+  }
 
   // reset to prevent stale references
   for (size_t i = 0; i < num_joints_; i++)
@@ -523,28 +556,33 @@ void AdmittanceController::read_state_from_hardware(
   bool nan_velocity = false;
   bool nan_acceleration = false;
 
-  size_t pos_ind = 0;
-  size_t vel_ind = pos_ind + has_velocity_state_interface_;
-  size_t acc_ind = vel_ind + has_acceleration_state_interface_;
   for (size_t joint_ind = 0; joint_ind < num_joints_; ++joint_ind)
   {
     if (has_position_state_interface_)
     {
       state_current.positions[joint_ind] =
-        state_interfaces_[pos_ind * num_joints_ + joint_ind].get_value();
+        joint_state_interface_[0][joint_ind].get().get_value();
       nan_position |= std::isnan(state_current.positions[joint_ind]);
     }
     if (has_velocity_state_interface_)
     {
       state_current.velocities[joint_ind] =
-        state_interfaces_[vel_ind * num_joints_ + joint_ind].get_value();
+        joint_state_interface_[1][joint_ind].get().get_value();
       nan_velocity |= std::isnan(state_current.velocities[joint_ind]);
     }
     if (has_acceleration_state_interface_)
     {
       state_current.accelerations[joint_ind] =
-        state_interfaces_[acc_ind * num_joints_ + joint_ind].get_value();
+        joint_state_interface_[2][joint_ind].get().get_value();
       nan_acceleration |= std::isnan(state_current.accelerations[joint_ind]);
+    }
+    if (has_effort_state_interface_)
+    {
+      joint_efforts_[joint_ind] = joint_state_interface_[3][joint_ind].get().get_value();
+      if (std::isnan(joint_efforts_[joint_ind]))
+      {
+        joint_efforts_[joint_ind] = 0.0;
+      }
     }
   }
 
@@ -559,6 +597,12 @@ void AdmittanceController::read_state_from_hardware(
   if (nan_acceleration)
   {
     state_current.accelerations = last_commanded_.accelerations;
+  }
+
+  if (!force_torque_sensor_)
+  {
+    ft_values = geometry_msgs::msg::Wrench();
+    return;
   }
 
   // if any ft_values are nan, assume values are zero

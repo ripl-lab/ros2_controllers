@@ -114,6 +114,7 @@ protected:
   bool has_position_state_interface_ = false;
   bool has_velocity_state_interface_ = false;
   bool has_acceleration_state_interface_ = false;
+  bool has_effort_state_interface_ = false;
   bool has_position_command_interface_ = false;
   bool has_velocity_command_interface_ = false;
   bool has_acceleration_command_interface_ = false;
@@ -123,11 +124,12 @@ protected:
   // as the following constants
   const std::vector<std::string> allowed_interface_types_ = {
     hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY,
-    hardware_interface::HW_IF_ACCELERATION};
+    hardware_interface::HW_IF_ACCELERATION, hardware_interface::HW_IF_EFFORT};
 
   // internal reference values
   std::vector<std::reference_wrapper<double>> position_reference_;
   std::vector<std::reference_wrapper<double>> velocity_reference_;
+  std::vector<double> joint_efforts_;
 
   // Admittance rule and dependent variables;
   std::unique_ptr<admittance_controller::AdmittanceRule> admittance_;

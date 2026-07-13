@@ -19,6 +19,8 @@
 
 #include "admittance_controller/admittance_rule.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -164,6 +166,67 @@ bool AdmittanceRule::get_all_transforms(
     admittance_transforms_.base_control_);
 
   return success;
+}
+
+bool AdmittanceRule::estimate_wrench_from_joint_efforts(
+  const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+  const std::vector<double> & joint_efforts, const std::string & link_name, double damping,
+  geometry_msgs::msg::Wrench & estimated_wrench)
+{
+  if (!kinematics_ || current_joint_state.positions.size() != num_joints_ ||
+      joint_efforts.size() != num_joints_)
+  {
+    return false;
+  }
+
+  Eigen::VectorXd joint_pos(num_joints_);
+  Eigen::VectorXd tau(num_joints_);
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    if (!std::isfinite(current_joint_state.positions[index]) || !std::isfinite(joint_efforts[index]))
+    {
+      return false;
+    }
+    joint_pos[static_cast<Eigen::Index>(index)] = current_joint_state.positions[index];
+    tau[static_cast<Eigen::Index>(index)] = joint_efforts[index];
+  }
+
+  Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian(6, static_cast<Eigen::Index>(num_joints_));
+  if (!kinematics_->calculate_jacobian(joint_pos, link_name, jacobian) ||
+      jacobian.cols() != static_cast<Eigen::Index>(num_joints_))
+  {
+    return false;
+  }
+
+  damping = std::max(0.0, damping);
+  const double lambda_squared = damping * damping;
+  const Eigen::Matrix<double, 6, 6> regularized =
+    jacobian * jacobian.transpose() +
+    lambda_squared * Eigen::Matrix<double, 6, 6>::Identity();
+  const Eigen::Matrix<double, 6, 1> wrench_base = regularized.ldlt().solve(jacobian * tau);
+
+  Eigen::Isometry3d transform_base_link;
+  if (!wrench_base.allFinite() ||
+      !kinematics_->calculate_link_transform(joint_pos, link_name, transform_base_link))
+  {
+    return false;
+  }
+
+  // The admittance rule accepts a wrench expressed in the configured sensor
+  // frame and transforms it to base. KDL's Jacobian is expressed in base, so
+  // rotate the estimate back to the link frame before handing it downstream.
+  const Eigen::Matrix3d rotation_link_base = transform_base_link.rotation().transpose();
+  Eigen::Matrix<double, 6, 1> wrench_link;
+  wrench_link.head<3>() = rotation_link_base * wrench_base.head<3>();
+  wrench_link.tail<3>() = rotation_link_base * wrench_base.tail<3>();
+
+  estimated_wrench.force.x = wrench_link[0];
+  estimated_wrench.force.y = wrench_link[1];
+  estimated_wrench.force.z = wrench_link[2];
+  estimated_wrench.torque.x = wrench_link[3];
+  estimated_wrench.torque.y = wrench_link[4];
+  estimated_wrench.torque.z = wrench_link[5];
+  return true;
 }
 
 // Update from reference joint states

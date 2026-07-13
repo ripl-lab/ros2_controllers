@@ -153,6 +153,21 @@ public:
     trajectory_msgs::msg::JointTrajectoryPoint & desired_joint_states);
 
   /**
+   * Estimate the TCP wrench from measured joint efforts using tau = J^T F.
+   *
+   * \param[in] current_joint_state current joint state of the robot
+   * \param[in] joint_efforts measured joint efforts
+   * \param[in] link_name frame where the wrench is estimated
+   * \param[in] damping damping factor for the least-squares solve
+   * \param[out] estimated_wrench estimated wrench message
+   * \return true if the Jacobian and solve are valid
+   */
+  bool estimate_wrench_from_joint_efforts(
+    const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+    const std::vector<double> & joint_efforts, const std::string & link_name, double damping,
+    geometry_msgs::msg::Wrench & estimated_wrench);
+
+  /**
    * Set fields of `state_message` from current admittance controller state.
    *
    * \param[out] state_message message containing target position/vel/accel, wrench, and actual
