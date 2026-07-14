@@ -103,12 +103,14 @@ bool AdmittanceRule::initialize_pinocchio_model(const std::string & robot_descri
         return false;
       }
       const auto joint_id = pinocchio_model_.getJointId(joint_name);
-      if (pinocchio_model_.joints[joint_id].nq() != 1 ||
-          pinocchio_model_.joints[joint_id].nv() != 1)
+      if (pinocchio_model_.joints[joint_id].nv() != 1 ||
+          (pinocchio_model_.joints[joint_id].nq() != 1 &&
+           pinocchio_model_.joints[joint_id].nq() != 2))
       {
         RCLCPP_ERROR(
           rclcpp::get_logger("AdmittanceRule"),
-          "Joint '%s' must be a one-DoF joint for the fixed-base estimator.", joint_name.c_str());
+          "Joint '%s' must be a scalar revolute or prismatic joint for the fixed-base estimator.",
+          joint_name.c_str());
         return false;
       }
       controller_joint_ids_.push_back(joint_id);
@@ -161,7 +163,16 @@ bool AdmittanceRule::update_pinocchio_kinematics(const std::vector<double> & pos
       return false;
     }
     const auto joint_id = controller_joint_ids_[index];
-    pinocchio_q_[pinocchio_model_.joints[joint_id].idx_q()] = positions[index];
+    const auto q_index = pinocchio_model_.joints[joint_id].idx_q();
+    if (pinocchio_model_.joints[joint_id].nq() == 1)
+    {
+      pinocchio_q_[q_index] = positions[index];
+    }
+    else
+    {
+      pinocchio_q_[q_index] = std::cos(positions[index]);
+      pinocchio_q_[q_index + 1] = std::sin(positions[index]);
+    }
   }
   pinocchio::forwardKinematics(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
   pinocchio::computeJointJacobians(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
@@ -581,6 +592,24 @@ controller_interface::return_type AdmittanceRule::update(
 
   // Compute admittance control law
   vec_to_eigen(current_joint_state.positions, admittance_state_.current_joint_pos);
+  if (parameters_.admittance.state_synchronization)
+  {
+    for (size_t i = 0; i < num_joints_; ++i)
+    {
+      const auto idx = static_cast<Eigen::Index>(i);
+      const double measured_offset =
+        current_joint_state.positions[i] - reference_joint_state.positions[i];
+      const double tracking_error = admittance_state_.joint_pos[idx] - measured_offset;
+      const double max_tracking_error = parameters_.admittance.max_tracking_error;
+      if (max_tracking_error > 0.0 && std::abs(tracking_error) > max_tracking_error)
+      {
+        admittance_state_.joint_pos[idx] = measured_offset +
+          std::copysign(max_tracking_error, tracking_error);
+      }
+      admittance_state_.joint_vel[idx] =
+        current_joint_state.velocities[i] - reference_joint_state.velocities[i];
+    }
+  }
   admittance_state_.rot_base_control = admittance_transforms_.base_control_.rotation();
   admittance_state_.ref_trans_base_ft = admittance_transforms_.ref_base_ft_;
   admittance_state_.ft_sensor_frame = parameters_.ft_sensor.frame.id;
@@ -676,6 +705,13 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   // Compute admittance control law in the base frame: F = M*x_ddot + D*x_dot + K*x
   Eigen::Matrix<double, 6, 1> X_ddot =
     admittance_state.mass_inv.cwiseProduct(F_base - D * X_dot - K * X);
+  const double max_cartesian_acceleration =
+    parameters_.admittance.max_cartesian_acceleration;
+  if (max_cartesian_acceleration > 0.0)
+  {
+    X_ddot = X_ddot.cwiseMax(-max_cartesian_acceleration)
+               .cwiseMin(max_cartesian_acceleration);
+  }
   success &= cartesian_to_joint_delta(
     admittance_state.current_joint_pos, X_ddot, admittance_state.ft_sensor_frame,
     admittance_state.joint_acc);
@@ -687,9 +723,37 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
       parameters_.admittance.joint_damping * admittance_state.joint_vel[i];
   }
 
+  const double max_joint_acceleration = parameters_.admittance.max_joint_acceleration;
+  if (max_joint_acceleration > 0.0)
+  {
+    admittance_state.joint_acc = admittance_state.joint_acc
+      .cwiseMax(-max_joint_acceleration).cwiseMin(max_joint_acceleration);
+  }
+
   // integrate motion in joint space
   admittance_state.joint_vel += (admittance_state.joint_acc) * dt;
+  const double max_joint_velocity = parameters_.admittance.max_joint_velocity;
+  if (max_joint_velocity > 0.0)
+  {
+    admittance_state.joint_vel = admittance_state.joint_vel
+      .cwiseMax(-max_joint_velocity).cwiseMin(max_joint_velocity);
+  }
   admittance_state.joint_pos += admittance_state.joint_vel * dt;
+  const double max_joint_displacement = parameters_.admittance.max_joint_displacement;
+  if (max_joint_displacement > 0.0)
+  {
+    const Eigen::VectorXd unclamped = admittance_state.joint_pos;
+    admittance_state.joint_pos = admittance_state.joint_pos
+      .cwiseMax(-max_joint_displacement).cwiseMin(max_joint_displacement);
+    for (Eigen::Index i = 0; i < admittance_state.joint_pos.size(); ++i)
+    {
+      if (admittance_state.joint_pos[i] != unclamped[i] &&
+          admittance_state.joint_vel[i] * unclamped[i] > 0.0)
+      {
+        admittance_state.joint_vel[i] = 0.0;
+      }
+    }
+  }
 
   // calculate admittance velocity corresponding to joint velocity ("base_link" frame)
   success &= joint_to_cartesian_delta(

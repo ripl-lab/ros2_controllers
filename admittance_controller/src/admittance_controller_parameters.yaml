@@ -183,6 +183,41 @@ admittance_controller:
         gt_eq: [ 0.0 ]
       }
     }
+    state_synchronization: {
+      type: bool,
+      default_value: true,
+      description: "Synchronize virtual joint offset and velocity to measured tracking state before each admittance integration step."
+    }
+    max_tracking_error: {
+      type: double,
+      default_value: 0.1,
+      description: "Maximum virtual-to-measured joint tracking error before anti-windup synchronization, in radians.",
+      validation: { gt_eq: [0.0] }
+    }
+    max_cartesian_acceleration: {
+      type: double,
+      default_value: 2.0,
+      description: "Per-axis Cartesian acceleration limit. Zero disables the limit.",
+      validation: { gt_eq: [0.0] }
+    }
+    max_joint_acceleration: {
+      type: double,
+      default_value: 2.0,
+      description: "Per-joint acceleration limit in rad/s^2. Zero disables the limit.",
+      validation: { gt_eq: [0.0] }
+    }
+    max_joint_velocity: {
+      type: double,
+      default_value: 0.25,
+      description: "Per-joint admittance velocity limit in rad/s. Zero disables the limit.",
+      validation: { gt_eq: [0.0] }
+    }
+    max_joint_displacement: {
+      type: double,
+      default_value: 0.5,
+      description: "Per-joint displacement from the reference in radians. Zero disables the limit.",
+      validation: { gt_eq: [0.0] }
+    }
 
   # general settings
   robot_description: {
