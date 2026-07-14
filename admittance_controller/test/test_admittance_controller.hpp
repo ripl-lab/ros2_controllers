@@ -71,6 +71,8 @@ class TestableAdmittanceController : public admittance_controller::AdmittanceCon
   FRIEND_TEST(AdmittanceControllerTest, check_frame_ids_in_controller_state);
 
 public:
+  admittance_controller::AdmittanceRule & rule() { return *admittance_; }
+
   CallbackReturn on_init() override
   {
     if (!get_node()->has_parameter("robot_description"))
@@ -359,8 +361,8 @@ protected:
   // TODO(anyone): adjust the members as needed
 
   // Controller-related parameters
-  const std::vector<std::string> joint_names_ = {"joint1", "joint2", "joint3",
-                                                 "joint4", "joint5", "joint6"};
+  const std::vector<std::string> joint_names_ = {"joint_a1", "joint_a2", "joint_a3",
+                                                 "joint_a4", "joint_a5", "joint_a6"};
   std::vector<std::string> command_interface_types_ = {"position"};
   const std::vector<std::string> state_interface_types_ = {"position"};
   const std::string ft_sensor_name_ = "ft_sensor_name";

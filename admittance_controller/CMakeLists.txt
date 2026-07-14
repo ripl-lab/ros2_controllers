@@ -13,16 +13,14 @@ set(THIS_PACKAGE_INCLUDE_DEPENDS
   generate_parameter_library
   geometry_msgs
   hardware_interface
-  kinematics_interface
   pluginlib
+  pinocchio
   rclcpp
   rclcpp_lifecycle
   realtime_tools
   tf2
   tf2_eigen
   tf2_geometry_msgs
-  tf2_kdl
-  tf2_ros
   TinyXML2
   trajectory_msgs
 )
@@ -49,6 +47,7 @@ target_include_directories(admittance_controller PUBLIC
 target_link_libraries(admittance_controller PUBLIC
   admittance_controller_parameters
   Eigen3::Eigen
+  pinocchio::pinocchio
 )
 ament_target_dependencies(admittance_controller PUBLIC ${THIS_PACKAGE_INCLUDE_DEPENDS})
 
@@ -62,9 +61,6 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gmock REQUIRED)
   find_package(controller_manager REQUIRED)
   find_package(ros2_control_test_assets REQUIRED)
-
-  # Dynamically loaded during test
-  find_package(kinematics_interface_kdl REQUIRED)
 
   add_definitions(-DTEST_FILES_DIRECTORY="${CMAKE_CURRENT_SOURCE_DIR}/test")
 

@@ -52,6 +52,7 @@ const auto valid_6d_robot_urdf =
     </collision>
   </link>
   <link name="link_1">
+    <inertial><mass value="1.0"/><origin xyz="0.1 0 0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
@@ -69,6 +70,7 @@ const auto valid_6d_robot_urdf =
     </collision>
   </link>
   <link name="link_2">
+    <inertial><mass value="1.0"/><origin xyz="0.1 0 0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
@@ -86,6 +88,7 @@ const auto valid_6d_robot_urdf =
     </collision>
   </link>
   <link name="link_3">
+    <inertial><mass value="1.0"/><origin xyz="0.1 0 0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
@@ -103,6 +106,7 @@ const auto valid_6d_robot_urdf =
     </collision>
   </link>
   <link name="link_4">
+    <inertial><mass value="1.0"/><origin xyz="0.1 0 0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
@@ -120,6 +124,7 @@ const auto valid_6d_robot_urdf =
     </collision>
   </link>
   <link name="link_5">
+    <inertial><mass value="1.0"/><origin xyz="0.1 0 0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
@@ -137,6 +142,7 @@ const auto valid_6d_robot_urdf =
     </collision>
   </link>
   <link name="link_6">
+    <inertial><mass value="1.0"/><origin xyz="0.05 0 0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>

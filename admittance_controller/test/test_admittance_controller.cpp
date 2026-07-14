@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include <Eigen/Eigenvalues>
+
 // Test on_init returns ERROR when a required parameter is missing
 TEST_P(AdmittanceControllerTestParameterizedMissingParameters, one_init_parameter_is_missing)
 {
@@ -33,7 +35,7 @@ INSTANTIATE_TEST_SUITE_P(
     "admittance.mass", "admittance.selected_axes", "admittance.stiffness", "command_interfaces",
     "control.frame.id", "fixed_world_frame.frame.id", "ft_sensor.frame.id", "ft_sensor.name",
     "gravity_compensation.CoG.pos", "gravity_compensation.frame.id", "joints", "kinematics.base",
-    "kinematics.plugin_name", "kinematics.plugin_package", "kinematics.tip", "state_interfaces"));
+    "kinematics.tip", "state_interfaces"));
 
 INSTANTIATE_TEST_SUITE_P(
   InvalidParameterDuringConfiguration, AdmittanceControllerTestParameterizedInvalidParameters,
@@ -360,6 +362,151 @@ TEST_F(AdmittanceControllerTest, check_frame_ids_in_controller_state)
   ASSERT_EQ(
     msg.admittance_position.header.frame_id, controller_->admittance_->parameters_.kinematics.base);
   ASSERT_EQ(msg.admittance_position.child_frame_id, "admittance_offset");
+}
+
+TEST_F(AdmittanceControllerTest, pinocchio_model_terms_are_composed_explicitly)
+{
+  ASSERT_EQ(SetUpController(), controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+  auto & rule = controller_->rule();
+  rule.parameters_.joint_effort_wrench_estimator.joint_viscous_damping.assign(
+    joint_names_.size(), 0.5);
+
+  trajectory_msgs::msg::JointTrajectoryPoint state;
+  state.positions = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
+  state.velocities = {0.3, -0.2, 0.1, 0.4, -0.3, 0.2};
+  const Eigen::VectorXd acceleration =
+    Eigen::Map<const Eigen::VectorXd>(state.positions.data(), state.positions.size()) * 0.25;
+  admittance_controller::JointTorqueTerms terms;
+  ASSERT_TRUE(rule.compute_joint_torque_terms(state, acceleration, terms));
+
+  EXPECT_TRUE(terms.mass.isApprox(terms.mass.transpose(), 1e-10));
+  EXPECT_GT(terms.mass.selfadjointView<Eigen::Lower>().eigenvalues().minCoeff(), 0.0);
+  EXPECT_TRUE(terms.coriolis.allFinite());
+  EXPECT_TRUE(terms.gravity.allFinite());
+  for (size_t index = 0; index < joint_names_.size(); ++index)
+  {
+    EXPECT_NEAR(terms.viscous[static_cast<Eigen::Index>(index)], 0.5 * state.velocities[index], 1e-12);
+  }
+  const Eigen::VectorXd velocity =
+    Eigen::Map<const Eigen::VectorXd>(state.velocities.data(), state.velocities.size());
+  EXPECT_TRUE(terms.total.isApprox(
+    terms.mass * acceleration + terms.coriolis * velocity + terms.gravity + terms.viscous,
+    1e-10));
+}
+
+TEST_F(AdmittanceControllerTest, pinocchio_jacobian_matches_frame_finite_difference)
+{
+  ASSERT_EQ(SetUpController(), controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+  auto & rule = controller_->rule();
+  std::vector<double> position = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
+  Eigen::Isometry3d transform;
+  Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian;
+  ASSERT_TRUE(rule.calculate_frame_kinematics(position, ik_tip_frame_, transform, jacobian));
+
+  constexpr double step = 1e-7;
+  for (size_t index = 0; index < position.size(); ++index)
+  {
+    auto perturbed_position = position;
+    perturbed_position[index] += step;
+    Eigen::Isometry3d perturbed_transform;
+    Eigen::Matrix<double, 6, Eigen::Dynamic> unused_jacobian;
+    ASSERT_TRUE(rule.calculate_frame_kinematics(
+      perturbed_position, ik_tip_frame_, perturbed_transform, unused_jacobian));
+    const Eigen::Vector3d linear_difference =
+      (perturbed_transform.translation() - transform.translation()) / step;
+    const Eigen::AngleAxisd rotation_difference(
+      perturbed_transform.rotation() * transform.rotation().transpose());
+    const Eigen::Vector3d angular_difference =
+      rotation_difference.angle() * rotation_difference.axis() / step;
+    EXPECT_TRUE(linear_difference.isApprox(
+      jacobian.block<3, 1>(0, static_cast<Eigen::Index>(index)), 1e-5));
+    EXPECT_TRUE(angular_difference.isApprox(
+      jacobian.block<3, 1>(3, static_cast<Eigen::Index>(index)), 1e-5));
+  }
+}
+
+TEST_F(AdmittanceControllerTest, synthetic_wrench_is_recovered_in_both_effort_modes)
+{
+  ASSERT_EQ(SetUpController(), controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+  auto & rule = controller_->rule();
+  trajectory_msgs::msg::JointTrajectoryPoint state;
+  state.positions = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
+  state.velocities = {0.3, -0.2, 0.1, 0.4, -0.3, 0.2};
+  state.accelerations = {0.1, -0.05, 0.02, 0.03, -0.04, 0.01};
+  const Eigen::VectorXd acceleration =
+    Eigen::Map<const Eigen::VectorXd>(state.accelerations.data(), state.accelerations.size());
+  admittance_controller::JointTorqueTerms terms;
+  ASSERT_TRUE(rule.compute_joint_torque_terms(state, acceleration, terms));
+
+  Eigen::Isometry3d transform;
+  Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian;
+  ASSERT_TRUE(rule.calculate_frame_kinematics(state.positions, ik_tip_frame_, transform, jacobian));
+  Eigen::Matrix<double, 6, 1> wrench_base;
+  wrench_base << 3.0, -2.0, 4.0, 0.4, -0.3, 0.2;
+  const Eigen::VectorXd external_tau = jacobian.transpose() * wrench_base;
+  Eigen::Matrix<double, 6, 1> wrench_link;
+  wrench_link.head<3>() = transform.rotation().transpose() * wrench_base.head<3>();
+  wrench_link.tail<3>() = transform.rotation().transpose() * wrench_base.tail<3>();
+  auto message_to_vector = [](const geometry_msgs::msg::Wrench & message)
+  {
+    Eigen::Matrix<double, 6, 1> result;
+    result << message.force.x, message.force.y, message.force.z, message.torque.x,
+      message.torque.y, message.torque.z;
+    return result;
+  };
+
+  geometry_msgs::msg::Wrench estimate;
+  rule.parameters_.joint_effort_wrench_estimator.effort_mode = "measured";
+  std::vector<double> measured_effort(joint_names_.size());
+  for (size_t index = 0; index < measured_effort.size(); ++index)
+  {
+    measured_effort[index] = terms.total[static_cast<Eigen::Index>(index)] -
+      external_tau[static_cast<Eigen::Index>(index)];
+  }
+  ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
+    state, measured_effort, ik_tip_frame_, 1e-8, true, 0.001, estimate));
+  EXPECT_TRUE(message_to_vector(estimate).isApprox(wrench_link, 1e-5));
+
+  rule.parameters_.joint_effort_wrench_estimator.effort_mode = "external";
+  std::vector<double> external_effort(external_tau.data(), external_tau.data() + external_tau.size());
+  ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
+    state, external_effort, ik_tip_frame_, 1e-8, false, 0.001, estimate));
+  EXPECT_TRUE(message_to_vector(estimate).isApprox(wrench_link, 1e-5));
+}
+
+TEST_F(AdmittanceControllerTest, acceleration_fallback_and_singular_solve_remain_finite)
+{
+  ASSERT_EQ(SetUpController(), controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+  auto & rule = controller_->rule();
+  rule.parameters_.joint_effort_wrench_estimator.effort_mode = "measured";
+  rule.parameters_.joint_effort_wrench_estimator.acceleration_filter_coefficient = 1.0;
+  trajectory_msgs::msg::JointTrajectoryPoint state;
+  state.positions.assign(joint_names_.size(), 0.0);
+  state.velocities.assign(joint_names_.size(), 0.0);
+  const Eigen::VectorXd zero = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(joint_names_.size()));
+  admittance_controller::JointTorqueTerms terms;
+  ASSERT_TRUE(rule.compute_joint_torque_terms(state, zero, terms));
+  std::vector<double> measured(terms.total.data(), terms.total.data() + terms.total.size());
+  geometry_msgs::msg::Wrench estimate;
+  ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
+    state, measured, ik_tip_frame_, 0.05, false, 0.01, estimate));
+
+  state.velocities.assign(joint_names_.size(), 0.01);
+  const Eigen::VectorXd differentiated = Eigen::VectorXd::Ones(zero.size());
+  ASSERT_TRUE(rule.compute_joint_torque_terms(state, differentiated, terms));
+  measured.assign(terms.total.data(), terms.total.data() + terms.total.size());
+  ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
+    state, measured, ik_tip_frame_, 0.05, false, 0.01, estimate));
+  EXPECT_TRUE(std::isfinite(estimate.force.x));
+  EXPECT_TRUE(std::isfinite(estimate.force.y));
+  EXPECT_TRUE(std::isfinite(estimate.force.z));
+  EXPECT_TRUE(std::isfinite(estimate.torque.x));
+  EXPECT_TRUE(std::isfinite(estimate.torque.y));
+  EXPECT_TRUE(std::isfinite(estimate.torque.z));
 }
 
 int main(int argc, char ** argv)

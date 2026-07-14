@@ -8,7 +8,7 @@ Admittance Controller
 Admittance controller enables you do zero-force control from a force measured on your TCP.
 The controller implements ``ChainedControllerInterface``, so it is possible to add another controllers in front of it, e.g., ``JointTrajectoryController``.
 
-The controller requires an external kinematics plugin to function. The `kinematics_interface <https://github.com/ros-controls/kinematics_interface>`_ repository provides an interface and an implementation that the admittance controller can use.
+The controller builds a fixed-base Pinocchio model from ``robot_description`` for forward and differential kinematics. Legacy kinematics plugin parameters are accepted for compatibility but ignored.
 
 
 ROS 2 interface of the controller

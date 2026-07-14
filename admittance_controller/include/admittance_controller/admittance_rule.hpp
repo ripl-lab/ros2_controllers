@@ -19,6 +19,8 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <pinocchio/multibody/data.hpp>
+#include <pinocchio/multibody/model.hpp>
 #include <map>
 #include <memory>
 #include <string>
@@ -29,13 +31,8 @@
 #include "control_toolbox/filters.hpp"
 #include "controller_interface/controller_interface.hpp"
 #include "geometry_msgs/msg/wrench_stamped.hpp"
-#include "kinematics_interface/kinematics_interface.hpp"
-#include "pluginlib/class_loader.hpp"
 #include "tf2_eigen/tf2_eigen.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
-#include "tf2_kdl/tf2_kdl.hpp"
-#include "tf2_ros/buffer.h"
-#include "tf2_ros/transform_listener.h"
 #include "trajectory_msgs/msg/joint_trajectory_point.hpp"
 
 namespace admittance_controller
@@ -96,6 +93,15 @@ struct AdmittanceState
   std::string ft_sensor_frame;
 };
 
+struct JointTorqueTerms
+{
+  Eigen::MatrixXd mass;
+  Eigen::MatrixXd coriolis;
+  Eigen::VectorXd gravity;
+  Eigen::VectorXd viscous;
+  Eigen::VectorXd total;
+};
+
 class AdmittanceRule
 {
 public:
@@ -117,8 +123,7 @@ public:
   controller_interface::return_type reset(const size_t num_joints);
 
   /**
-   * Calculate all transforms needed for admittance control using the loader kinematics plugin. If
-   * the transform does not exist in the kinematics model, then TF will be used for lookup. The
+   * Calculate all transforms needed for admittance control using Pinocchio. The
    * return value is true if all transformation are calculated without an error \param[in]
    * current_joint_state current joint state of the robot \param[in] reference_joint_state input
    * joint state reference \param[out] success true if no calls to the kinematics interface fail
@@ -153,19 +158,32 @@ public:
     trajectory_msgs::msg::JointTrajectoryPoint & desired_joint_states);
 
   /**
-   * Estimate the TCP wrench from measured joint efforts using tau = J^T F.
+   * Estimate the TCP wrench from joint efforts using a rigid-body torque residual.
    *
    * \param[in] current_joint_state current joint state of the robot
    * \param[in] joint_efforts measured joint efforts
    * \param[in] link_name frame where the wrench is estimated
    * \param[in] damping damping factor for the least-squares solve
+   * \param[in] acceleration_measured whether accelerations came from a hardware interface
+   * \param[in] period controller sample period used by acceleration fallback
    * \param[out] estimated_wrench estimated wrench message
    * \return true if the Jacobian and solve are valid
    */
   bool estimate_wrench_from_joint_efforts(
     const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
     const std::vector<double> & joint_efforts, const std::string & link_name, double damping,
-    geometry_msgs::msg::Wrench & estimated_wrench);
+    bool acceleration_measured, double period, geometry_msgs::msg::Wrench & estimated_wrench);
+
+  /// Compute controller-joint-order Pinocchio torque terms for diagnostics and tests.
+  bool compute_joint_torque_terms(
+    const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+    const Eigen::VectorXd & acceleration, JointTorqueTerms & terms);
+
+  /// Calculate a base-aligned frame placement and Jacobian in controller joint order.
+  bool calculate_frame_kinematics(
+    const std::vector<double> & positions, const std::string & frame_name,
+    Eigen::Isometry3d & transform,
+    Eigen::Matrix<double, 6, Eigen::Dynamic> & jacobian);
 
   /**
    * Set fields of `state_message` from current admittance controller state.
@@ -209,10 +227,28 @@ protected:
   // number of robot joint
   size_t num_joints_;
 
-  // Kinematics interface plugin loader
-  std::shared_ptr<pluginlib::ClassLoader<kinematics_interface::KinematicsInterface>>
-    kinematics_loader_;
-  std::unique_ptr<kinematics_interface::KinematicsInterface> kinematics_;
+  bool initialize_pinocchio_model(const std::string & robot_description);
+  bool update_pinocchio_kinematics(const std::vector<double> & positions);
+  bool get_frame_transform(const std::string & frame_name, Eigen::Isometry3d & transform) const;
+  bool get_frame_jacobian(
+    const std::string & frame_name, Eigen::Matrix<double, 6, Eigen::Dynamic> & jacobian);
+  bool cartesian_to_joint_delta(
+    const Eigen::VectorXd & positions, const Eigen::Matrix<double, 6, 1> & cartesian,
+    const std::string & frame_name, Eigen::VectorXd & joints);
+  bool joint_to_cartesian_delta(
+    const Eigen::VectorXd & positions, const Eigen::VectorXd & joints,
+    const std::string & frame_name, Eigen::Matrix<double, 6, 1> & cartesian);
+
+  pinocchio::Model pinocchio_model_;
+  std::unique_ptr<pinocchio::Data> pinocchio_data_;
+  std::vector<pinocchio::JointIndex> controller_joint_ids_;
+  std::vector<Eigen::Index> controller_velocity_indices_;
+  Eigen::VectorXd pinocchio_q_;
+  Eigen::VectorXd pinocchio_v_;
+  Eigen::VectorXd pinocchio_a_;
+  Eigen::VectorXd previous_velocity_;
+  Eigen::VectorXd filtered_acceleration_;
+  bool have_previous_velocity_ = false;
 
   // filtered wrench in world frame
   Eigen::Matrix<double, 6, 1> wrench_world_;

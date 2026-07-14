@@ -35,11 +35,13 @@ admittance_controller:
   kinematics:
     plugin_name: {
       type: string,
-      description: "Specifies the name of the kinematics plugin to load."
+      default_value: "",
+      description: "Deprecated compatibility parameter; ignored by the Pinocchio implementation."
     }
     plugin_package: {
       type: string,
-      description: "Specifies the package name that contains the kinematics plugin."
+      default_value: "",
+      description: "Deprecated compatibility parameter; ignored by the Pinocchio implementation."
     }
     base: {
       type: string,
@@ -83,6 +85,27 @@ admittance_controller:
       validation: {
         gt_eq: [0.0]
       }
+    }
+    effort_mode: {
+      type: string,
+      default_value: "measured",
+      description: "Interpret effort as measured actuator torque ('measured') and subtract it from the rigid-body model, or as external generalized torque ('external').",
+      validation: {
+        one_of<>: [["measured", "external"]]
+      }
+    }
+    acceleration_filter_coefficient: {
+      type: double,
+      default_value: 0.1,
+      description: "Low-pass coefficient for velocity-differentiated acceleration when no acceleration state interface is available.",
+      validation: {
+        bounds<>: [0.0, 1.0]
+      }
+    }
+    joint_viscous_damping: {
+      type: double_array,
+      default_value: [],
+      description: "Optional controller-joint-order viscous damping override. Empty uses damping parsed from the URDF."
     }
 
   control:

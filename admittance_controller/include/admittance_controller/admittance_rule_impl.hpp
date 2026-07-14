@@ -22,18 +22,26 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
+#include <pinocchio/algorithm/crba.hpp>
+#include <pinocchio/algorithm/frames.hpp>
+#include <pinocchio/algorithm/jacobian.hpp>
+#include <pinocchio/algorithm/joint-configuration.hpp>
+#include <pinocchio/algorithm/model.hpp>
+#include <pinocchio/algorithm/rnea.hpp>
+#include <pinocchio/parsers/urdf.hpp>
 #include "rclcpp/duration.hpp"
 #include "rclcpp/utilities.hpp"
-#include "tf2_ros/transform_listener.h"
 
 namespace admittance_controller
 {
 
 constexpr auto NUM_CARTESIAN_DOF = 6;  // (3 translation + 3 rotation)
 
-/// Configure admittance rule memory for num joints and load kinematics interface
+/// Configure admittance rule memory for num joints and load the Pinocchio model.
 controller_interface::return_type AdmittanceRule::configure(
   const std::shared_ptr<rclcpp_lifecycle::LifecycleNode> & node, const size_t num_joints)
 {
@@ -42,45 +50,216 @@ controller_interface::return_type AdmittanceRule::configure(
   // initialize memory and values to zero  (non-realtime function)
   reset(num_joints);
 
-  // Load the differential IK plugin
-  if (!parameters_.kinematics.plugin_name.empty())
+  if (!parameters_.kinematics.plugin_name.empty() || !parameters_.kinematics.plugin_package.empty())
   {
-    try
-    {
-      // Make sure we destroy the interface first. Otherwise we might run into a segfault
-      if (kinematics_loader_)
-      {
-        kinematics_.reset();
-      }
-      kinematics_loader_ =
-        std::make_shared<pluginlib::ClassLoader<kinematics_interface::KinematicsInterface>>(
-          parameters_.kinematics.plugin_package, "kinematics_interface::KinematicsInterface");
-      kinematics_ = std::unique_ptr<kinematics_interface::KinematicsInterface>(
-        kinematics_loader_->createUnmanagedInstance(parameters_.kinematics.plugin_name));
-
-      if (!kinematics_->initialize(
-            node->get_node_parameters_interface(), parameters_.kinematics.tip))
-      {
-        return controller_interface::return_type::ERROR;
-      }
-    }
-    catch (pluginlib::PluginlibException & ex)
-    {
-      RCLCPP_ERROR(
-        rclcpp::get_logger("AdmittanceRule"), "Exception while loading the IK plugin '%s': '%s'",
-        parameters_.kinematics.plugin_name.c_str(), ex.what());
-      return controller_interface::return_type::ERROR;
-    }
+    RCLCPP_WARN(
+      node->get_logger(),
+      "kinematics.plugin_name and kinematics.plugin_package are deprecated and ignored; "
+      "admittance_controller now uses Pinocchio directly.");
   }
-  else
+
+  std::string robot_description;
+  if (!node->get_parameter("robot_description", robot_description) || robot_description.empty() ||
+      !initialize_pinocchio_model(robot_description))
   {
     RCLCPP_ERROR(
-      rclcpp::get_logger("AdmittanceRule"),
-      "A differential IK plugin name was not specified in the config file.");
+      node->get_logger(), "Failed to construct the Pinocchio model from robot_description.");
     return controller_interface::return_type::ERROR;
   }
 
   return controller_interface::return_type::OK;
+}
+
+bool AdmittanceRule::initialize_pinocchio_model(const std::string & robot_description)
+{
+  try
+  {
+    pinocchio::Model full_model;
+    pinocchio::urdf::buildModelFromXML(robot_description, full_model);
+    const std::set<std::string> controller_joints(
+      parameters_.joints.begin(), parameters_.joints.end());
+    std::vector<pinocchio::JointIndex> joints_to_lock;
+    for (
+      pinocchio::JointIndex joint_id = 1;
+      joint_id < static_cast<pinocchio::JointIndex>(full_model.njoints); ++joint_id)
+    {
+      if (controller_joints.count(full_model.names[joint_id]) == 0)
+      {
+        joints_to_lock.push_back(joint_id);
+      }
+    }
+
+    pinocchio_model_ = pinocchio::buildReducedModel(
+      full_model, joints_to_lock, pinocchio::neutral(full_model));
+    controller_joint_ids_.clear();
+    controller_velocity_indices_.clear();
+    for (const auto & joint_name : parameters_.joints)
+    {
+      if (!pinocchio_model_.existJointName(joint_name))
+      {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("AdmittanceRule"), "Joint '%s' is absent from robot_description.",
+          joint_name.c_str());
+        return false;
+      }
+      const auto joint_id = pinocchio_model_.getJointId(joint_name);
+      if (pinocchio_model_.joints[joint_id].nq() != 1 ||
+          pinocchio_model_.joints[joint_id].nv() != 1)
+      {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("AdmittanceRule"),
+          "Joint '%s' must be a one-DoF joint for the fixed-base estimator.", joint_name.c_str());
+        return false;
+      }
+      controller_joint_ids_.push_back(joint_id);
+      controller_velocity_indices_.push_back(pinocchio_model_.joints[joint_id].idx_v());
+    }
+
+    const std::vector<std::string> required_frames = {
+      parameters_.kinematics.base, parameters_.kinematics.tip, parameters_.ft_sensor.frame.id,
+      parameters_.fixed_world_frame.frame.id, parameters_.gravity_compensation.frame.id,
+      parameters_.control.frame.id};
+    for (const auto & frame : required_frames)
+    {
+      if (!pinocchio_model_.existFrame(frame))
+      {
+        RCLCPP_ERROR(
+          rclcpp::get_logger("AdmittanceRule"), "Frame '%s' is absent from robot_description.",
+          frame.c_str());
+        return false;
+      }
+    }
+
+    pinocchio_data_ = std::make_unique<pinocchio::Data>(pinocchio_model_);
+    pinocchio_q_ = pinocchio::neutral(pinocchio_model_);
+    pinocchio_v_ = Eigen::VectorXd::Zero(pinocchio_model_.nv);
+    pinocchio_a_ = Eigen::VectorXd::Zero(pinocchio_model_.nv);
+    previous_velocity_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints_));
+    filtered_acceleration_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints_));
+    have_previous_velocity_ = false;
+  }
+  catch (const std::exception & exception)
+  {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("AdmittanceRule"), "Pinocchio model error: %s", exception.what());
+    return false;
+  }
+  return true;
+}
+
+bool AdmittanceRule::update_pinocchio_kinematics(const std::vector<double> & positions)
+{
+  if (!pinocchio_data_ || positions.size() != num_joints_)
+  {
+    return false;
+  }
+  pinocchio_q_ = pinocchio::neutral(pinocchio_model_);
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    if (!std::isfinite(positions[index]))
+    {
+      return false;
+    }
+    const auto joint_id = controller_joint_ids_[index];
+    pinocchio_q_[pinocchio_model_.joints[joint_id].idx_q()] = positions[index];
+  }
+  pinocchio::forwardKinematics(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
+  pinocchio::computeJointJacobians(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
+  pinocchio::updateFramePlacements(pinocchio_model_, *pinocchio_data_);
+  return true;
+}
+
+bool AdmittanceRule::get_frame_transform(
+  const std::string & frame_name, Eigen::Isometry3d & transform) const
+{
+  if (!pinocchio_data_ || !pinocchio_model_.existFrame(frame_name))
+  {
+    return false;
+  }
+  const auto base_id = pinocchio_model_.getFrameId(parameters_.kinematics.base);
+  const auto frame_id = pinocchio_model_.getFrameId(frame_name);
+  const pinocchio::SE3 base_M_frame =
+    pinocchio_data_->oMf[base_id].inverse() * pinocchio_data_->oMf[frame_id];
+  transform = Eigen::Isometry3d::Identity();
+  transform.linear() = base_M_frame.rotation();
+  transform.translation() = base_M_frame.translation();
+  return true;
+}
+
+bool AdmittanceRule::get_frame_jacobian(
+  const std::string & frame_name, Eigen::Matrix<double, 6, Eigen::Dynamic> & jacobian)
+{
+  if (!pinocchio_data_ || !pinocchio_model_.existFrame(frame_name))
+  {
+    return false;
+  }
+  Eigen::Matrix<double, 6, Eigen::Dynamic> pinocchio_jacobian(6, pinocchio_model_.nv);
+  pinocchio_jacobian.setZero();
+  pinocchio::getFrameJacobian(
+    pinocchio_model_, *pinocchio_data_, pinocchio_model_.getFrameId(frame_name),
+    pinocchio::LOCAL_WORLD_ALIGNED, pinocchio_jacobian);
+  const auto base_id = pinocchio_model_.getFrameId(parameters_.kinematics.base);
+  const Eigen::Matrix3d rotation_base_world = pinocchio_data_->oMf[base_id].rotation().transpose();
+  jacobian.resize(6, static_cast<Eigen::Index>(num_joints_));
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    const Eigen::Index column = controller_velocity_indices_[index];
+    // Both Pinocchio and the controller store spatial motion as [linear, angular].
+    jacobian.block<3, 1>(0, static_cast<Eigen::Index>(index)) =
+      rotation_base_world * pinocchio_jacobian.block<3, 1>(0, column);
+    jacobian.block<3, 1>(3, static_cast<Eigen::Index>(index)) =
+      rotation_base_world * pinocchio_jacobian.block<3, 1>(3, column);
+  }
+  return jacobian.allFinite();
+}
+
+bool AdmittanceRule::cartesian_to_joint_delta(
+  const Eigen::VectorXd & positions, const Eigen::Matrix<double, 6, 1> & cartesian,
+  const std::string & frame_name, Eigen::VectorXd & joints)
+{
+  std::vector<double> position_vector(
+    positions.data(), positions.data() + positions.size());
+  if (!update_pinocchio_kinematics(position_vector))
+  {
+    return false;
+  }
+  Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian;
+  if (!get_frame_jacobian(frame_name, jacobian))
+  {
+    return false;
+  }
+  const double alpha = std::max(0.0, parameters_.kinematics.alpha);
+  const Eigen::Matrix<double, 6, 6> regularized = jacobian * jacobian.transpose() +
+    alpha * alpha * Eigen::Matrix<double, 6, 6>::Identity();
+  joints = jacobian.transpose() * regularized.ldlt().solve(cartesian);
+  return joints.allFinite();
+}
+
+bool AdmittanceRule::joint_to_cartesian_delta(
+  const Eigen::VectorXd & positions, const Eigen::VectorXd & joints,
+  const std::string & frame_name, Eigen::Matrix<double, 6, 1> & cartesian)
+{
+  std::vector<double> position_vector(
+    positions.data(), positions.data() + positions.size());
+  if (!update_pinocchio_kinematics(position_vector))
+  {
+    return false;
+  }
+  Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian;
+  if (!get_frame_jacobian(frame_name, jacobian) || joints.size() != jacobian.cols())
+  {
+    return false;
+  }
+  cartesian = jacobian * joints;
+  return cartesian.allFinite();
+}
+
+bool AdmittanceRule::calculate_frame_kinematics(
+  const std::vector<double> & positions, const std::string & frame_name,
+  Eigen::Isometry3d & transform, Eigen::Matrix<double, 6, Eigen::Dynamic> & jacobian)
+{
+  return update_pinocchio_kinematics(positions) && get_frame_transform(frame_name, transform) &&
+         get_frame_jacobian(frame_name, jacobian);
 }
 
 controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
@@ -111,6 +290,11 @@ controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
   // reset forces
   wrench_world_.setZero();
   end_effector_weight_.setZero();
+  have_previous_velocity_ = false;
+  if (filtered_acceleration_.size() > 0)
+  {
+    filtered_acceleration_.setZero();
+  }
 
   // load/initialize Eigen types from parameters
   apply_parameters_update();
@@ -145,55 +329,192 @@ bool AdmittanceRule::get_all_transforms(
   const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
   const trajectory_msgs::msg::JointTrajectoryPoint & reference_joint_state)
 {
-  // get reference transforms
-  bool success = kinematics_->calculate_link_transform(
-    reference_joint_state.positions, parameters_.ft_sensor.frame.id,
-    admittance_transforms_.ref_base_ft_);
+  bool success = update_pinocchio_kinematics(reference_joint_state.positions);
+  success &= get_frame_transform(
+    parameters_.ft_sensor.frame.id, admittance_transforms_.ref_base_ft_);
 
-  // get transforms at current configuration
-  success &= kinematics_->calculate_link_transform(
-    current_joint_state.positions, parameters_.ft_sensor.frame.id, admittance_transforms_.base_ft_);
-  success &= kinematics_->calculate_link_transform(
-    current_joint_state.positions, parameters_.kinematics.tip, admittance_transforms_.base_tip_);
-  success &= kinematics_->calculate_link_transform(
-    current_joint_state.positions, parameters_.fixed_world_frame.frame.id,
-    admittance_transforms_.world_base_);
-  success &= kinematics_->calculate_link_transform(
-    current_joint_state.positions, parameters_.gravity_compensation.frame.id,
-    admittance_transforms_.base_cog_);
-  success &= kinematics_->calculate_link_transform(
-    current_joint_state.positions, parameters_.control.frame.id,
-    admittance_transforms_.base_control_);
+  success &= update_pinocchio_kinematics(current_joint_state.positions);
+  success &= get_frame_transform(parameters_.ft_sensor.frame.id, admittance_transforms_.base_ft_);
+  success &= get_frame_transform(parameters_.kinematics.tip, admittance_transforms_.base_tip_);
+  success &= get_frame_transform(
+    parameters_.fixed_world_frame.frame.id, admittance_transforms_.world_base_);
+  success &= get_frame_transform(
+    parameters_.gravity_compensation.frame.id, admittance_transforms_.base_cog_);
+  success &= get_frame_transform(parameters_.control.frame.id, admittance_transforms_.base_control_);
 
   return success;
+}
+
+bool AdmittanceRule::compute_joint_torque_terms(
+  const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+  const Eigen::VectorXd & acceleration, JointTorqueTerms & terms)
+{
+  if (current_joint_state.positions.size() != num_joints_ ||
+      current_joint_state.velocities.size() != num_joints_ ||
+      acceleration.size() != static_cast<Eigen::Index>(num_joints_) ||
+      !update_pinocchio_kinematics(current_joint_state.positions))
+  {
+    return false;
+  }
+
+  pinocchio_v_.setZero();
+  pinocchio_a_.setZero();
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    if (!std::isfinite(current_joint_state.velocities[index]) ||
+        !std::isfinite(acceleration[static_cast<Eigen::Index>(index)]))
+    {
+      return false;
+    }
+    const Eigen::Index model_index = controller_velocity_indices_[index];
+    pinocchio_v_[model_index] = current_joint_state.velocities[index];
+    pinocchio_a_[model_index] = acceleration[static_cast<Eigen::Index>(index)];
+  }
+
+  pinocchio::crba(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
+  pinocchio_data_->M.triangularView<Eigen::StrictlyLower>() =
+    pinocchio_data_->M.transpose().triangularView<Eigen::StrictlyLower>();
+  const Eigen::MatrixXd model_coriolis = pinocchio::computeCoriolisMatrix(
+    pinocchio_model_, *pinocchio_data_, pinocchio_q_, pinocchio_v_);
+  const Eigen::VectorXd model_gravity = pinocchio::computeGeneralizedGravity(
+    pinocchio_model_, *pinocchio_data_, pinocchio_q_);
+
+  const Eigen::Index joint_count = static_cast<Eigen::Index>(num_joints_);
+  terms.mass.resize(joint_count, joint_count);
+  terms.coriolis.resize(joint_count, joint_count);
+  terms.gravity.resize(joint_count);
+  terms.viscous.resize(joint_count);
+  const auto & damping_override = parameters_.joint_effort_wrench_estimator.joint_viscous_damping;
+  if (!damping_override.empty() && damping_override.size() != num_joints_)
+  {
+    return false;
+  }
+  for (size_t row = 0; row < num_joints_; ++row)
+  {
+    const Eigen::Index controller_row = static_cast<Eigen::Index>(row);
+    const Eigen::Index model_row = controller_velocity_indices_[row];
+    terms.gravity[controller_row] = model_gravity[model_row];
+    const double viscous_damping = damping_override.empty()
+      ? pinocchio_model_.damping[model_row]
+      : damping_override[row];
+    terms.viscous[controller_row] = viscous_damping * pinocchio_v_[model_row];
+    for (size_t column = 0; column < num_joints_; ++column)
+    {
+      const Eigen::Index controller_column = static_cast<Eigen::Index>(column);
+      const Eigen::Index model_column = controller_velocity_indices_[column];
+      terms.mass(controller_row, controller_column) = pinocchio_data_->M(model_row, model_column);
+      terms.coriolis(controller_row, controller_column) =
+        model_coriolis(model_row, model_column);
+    }
+  }
+
+  Eigen::VectorXd controller_velocity(joint_count);
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    controller_velocity[static_cast<Eigen::Index>(index)] = current_joint_state.velocities[index];
+  }
+  terms.total = terms.mass * acceleration + terms.coriolis * controller_velocity +
+    terms.gravity + terms.viscous;
+  return terms.mass.allFinite() && terms.coriolis.allFinite() && terms.gravity.allFinite() &&
+         terms.viscous.allFinite() && terms.total.allFinite();
 }
 
 bool AdmittanceRule::estimate_wrench_from_joint_efforts(
   const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
   const std::vector<double> & joint_efforts, const std::string & link_name, double damping,
-  geometry_msgs::msg::Wrench & estimated_wrench)
+  bool acceleration_measured, double period, geometry_msgs::msg::Wrench & estimated_wrench)
 {
-  if (!kinematics_ || current_joint_state.positions.size() != num_joints_ ||
-      joint_efforts.size() != num_joints_)
+  if (!pinocchio_data_ || current_joint_state.positions.size() != num_joints_ ||
+      current_joint_state.velocities.size() != num_joints_ || joint_efforts.size() != num_joints_)
   {
     return false;
   }
 
-  Eigen::VectorXd joint_pos(num_joints_);
-  Eigen::VectorXd tau(num_joints_);
+  if (!update_pinocchio_kinematics(current_joint_state.positions))
+  {
+    return false;
+  }
+
+  Eigen::VectorXd measured_tau(static_cast<Eigen::Index>(num_joints_));
+  Eigen::VectorXd controller_acceleration(static_cast<Eigen::Index>(num_joints_));
   for (size_t index = 0; index < num_joints_; ++index)
   {
-    if (!std::isfinite(current_joint_state.positions[index]) || !std::isfinite(joint_efforts[index]))
+    if (!std::isfinite(current_joint_state.velocities[index]) ||
+        !std::isfinite(joint_efforts[index]))
     {
       return false;
     }
-    joint_pos[static_cast<Eigen::Index>(index)] = current_joint_state.positions[index];
-    tau[static_cast<Eigen::Index>(index)] = joint_efforts[index];
+    const Eigen::Index controller_index = static_cast<Eigen::Index>(index);
+    const Eigen::Index model_index = controller_velocity_indices_[index];
+    measured_tau[controller_index] = joint_efforts[index];
+    pinocchio_v_[model_index] = current_joint_state.velocities[index];
+  }
+
+  if (parameters_.joint_effort_wrench_estimator.effort_mode == "external")
+  {
+    controller_acceleration.setZero();
+  }
+  else if (acceleration_measured)
+  {
+    if (current_joint_state.accelerations.size() != num_joints_)
+    {
+      return false;
+    }
+    for (size_t index = 0; index < num_joints_; ++index)
+    {
+      if (!std::isfinite(current_joint_state.accelerations[index]))
+      {
+        return false;
+      }
+      controller_acceleration[static_cast<Eigen::Index>(index)] =
+        current_joint_state.accelerations[index];
+    }
+  }
+  else
+  {
+    if (!std::isfinite(period) || period <= 0.0)
+    {
+      return false;
+    }
+    Eigen::VectorXd current_velocity(static_cast<Eigen::Index>(num_joints_));
+    for (size_t index = 0; index < num_joints_; ++index)
+    {
+      current_velocity[static_cast<Eigen::Index>(index)] = current_joint_state.velocities[index];
+    }
+    if (have_previous_velocity_)
+    {
+      const double coefficient = std::clamp(
+        parameters_.joint_effort_wrench_estimator.acceleration_filter_coefficient, 0.0, 1.0);
+      const Eigen::VectorXd differentiated = (current_velocity - previous_velocity_) / period;
+      filtered_acceleration_ = coefficient * differentiated +
+        (1.0 - coefficient) * filtered_acceleration_;
+    }
+    else
+    {
+      filtered_acceleration_.setZero();
+      have_previous_velocity_ = true;
+    }
+    previous_velocity_ = current_velocity;
+    controller_acceleration = filtered_acceleration_;
+  }
+
+  Eigen::VectorXd external_tau = measured_tau;
+  if (parameters_.joint_effort_wrench_estimator.effort_mode == "measured")
+  {
+    JointTorqueTerms terms;
+    if (!compute_joint_torque_terms(current_joint_state, controller_acceleration, terms))
+    {
+      return false;
+    }
+    for (size_t index = 0; index < num_joints_; ++index)
+    {
+      const Eigen::Index controller_index = static_cast<Eigen::Index>(index);
+      external_tau[controller_index] = terms.total[controller_index] - measured_tau[controller_index];
+    }
   }
 
   Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian(6, static_cast<Eigen::Index>(num_joints_));
-  if (!kinematics_->calculate_jacobian(joint_pos, link_name, jacobian) ||
-      jacobian.cols() != static_cast<Eigen::Index>(num_joints_))
+  if (!get_frame_jacobian(link_name, jacobian))
   {
     return false;
   }
@@ -203,17 +524,17 @@ bool AdmittanceRule::estimate_wrench_from_joint_efforts(
   const Eigen::Matrix<double, 6, 6> regularized =
     jacobian * jacobian.transpose() +
     lambda_squared * Eigen::Matrix<double, 6, 6>::Identity();
-  const Eigen::Matrix<double, 6, 1> wrench_base = regularized.ldlt().solve(jacobian * tau);
+  const Eigen::Matrix<double, 6, 1> wrench_base =
+    regularized.ldlt().solve(jacobian * external_tau);
 
   Eigen::Isometry3d transform_base_link;
-  if (!wrench_base.allFinite() ||
-      !kinematics_->calculate_link_transform(joint_pos, link_name, transform_base_link))
+  if (!wrench_base.allFinite() || !get_frame_transform(link_name, transform_base_link))
   {
     return false;
   }
 
   // The admittance rule accepts a wrench expressed in the configured sensor
-  // frame and transforms it to base. KDL's Jacobian is expressed in base, so
+  // frame and transforms it to base. The Jacobian is expressed in base, so
   // rotate the estimate back to the link frame before handing it downstream.
   const Eigen::Matrix3d rotation_link_base = transform_base_link.rotation().transpose();
   Eigen::Matrix<double, 6, 1> wrench_link;
@@ -320,8 +641,15 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
 
   // calculate admittance relative offset in base frame
   Eigen::Isometry3d desired_trans_base_ft;
-  kinematics_->calculate_link_transform(
-    admittance_state.current_joint_pos, admittance_state.ft_sensor_frame, desired_trans_base_ft);
+  std::vector<double> current_position(
+    admittance_state.current_joint_pos.data(),
+    admittance_state.current_joint_pos.data() + admittance_state.current_joint_pos.size());
+  bool success = update_pinocchio_kinematics(current_position) &&
+    get_frame_transform(admittance_state.ft_sensor_frame, desired_trans_base_ft);
+  if (!success)
+  {
+    return false;
+  }
   Eigen::Matrix<double, 6, 1> X;
   X.block<3, 1>(0, 0) =
     desired_trans_base_ft.translation() - admittance_state.ref_trans_base_ft.translation();
@@ -348,7 +676,7 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   // Compute admittance control law in the base frame: F = M*x_ddot + D*x_dot + K*x
   Eigen::Matrix<double, 6, 1> X_ddot =
     admittance_state.mass_inv.cwiseProduct(F_base - D * X_dot - K * X);
-  bool success = kinematics_->convert_cartesian_deltas_to_joint_deltas(
+  success &= cartesian_to_joint_delta(
     admittance_state.current_joint_pos, X_ddot, admittance_state.ft_sensor_frame,
     admittance_state.joint_acc);
 
@@ -364,10 +692,10 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   admittance_state.joint_pos += admittance_state.joint_vel * dt;
 
   // calculate admittance velocity corresponding to joint velocity ("base_link" frame)
-  success &= kinematics_->convert_joint_deltas_to_cartesian_deltas(
+  success &= joint_to_cartesian_delta(
     admittance_state.current_joint_pos, admittance_state.joint_vel,
     admittance_state.ft_sensor_frame, admittance_state.admittance_velocity);
-  success &= kinematics_->convert_joint_deltas_to_cartesian_deltas(
+  success &= joint_to_cartesian_delta(
     admittance_state.current_joint_pos, admittance_state.joint_acc,
     admittance_state.ft_sensor_frame, admittance_state.admittance_acceleration);
 
