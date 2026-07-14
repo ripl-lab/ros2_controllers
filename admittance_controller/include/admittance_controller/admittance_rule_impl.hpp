@@ -103,12 +103,15 @@ bool AdmittanceRule::initialize_pinocchio_model(const std::string & robot_descri
         return false;
       }
       const auto joint_id = pinocchio_model_.getJointId(joint_name);
-      if (pinocchio_model_.joints[joint_id].nq() != 1 ||
+      const auto joint_nq = pinocchio_model_.joints[joint_id].nq();
+      if ((joint_nq != 1 && joint_nq != 2) ||
           pinocchio_model_.joints[joint_id].nv() != 1)
       {
         RCLCPP_ERROR(
           rclcpp::get_logger("AdmittanceRule"),
-          "Joint '%s' must be a one-DoF joint for the fixed-base estimator.", joint_name.c_str());
+          "Joint '%s' must be a bounded or continuous revolute one-DoF joint for the "
+          "fixed-base estimator.",
+          joint_name.c_str());
         return false;
       }
       controller_joint_ids_.push_back(joint_id);
@@ -161,7 +164,22 @@ bool AdmittanceRule::update_pinocchio_kinematics(const std::vector<double> & pos
       return false;
     }
     const auto joint_id = controller_joint_ids_[index];
-    pinocchio_q_[pinocchio_model_.joints[joint_id].idx_q()] = positions[index];
+    const auto & joint = pinocchio_model_.joints[joint_id];
+    const auto configuration_index = joint.idx_q();
+    if (joint.nq() == 1)
+    {
+      pinocchio_q_[configuration_index] = positions[index];
+    }
+    else if (joint.nq() == 2)
+    {
+      // Pinocichio stores an unbounded revolute joint as [cos(theta), sin(theta)].
+      pinocchio_q_[configuration_index] = std::cos(positions[ndex]);
+      pinocchio_q_[configuration_index + 1] = std::sin(positions[index]);
+    }
+    else
+    {
+      return false;
+    }
   }
   pinocchio::forwardKinematics(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
   pinocchio::computeJointJacobians(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
