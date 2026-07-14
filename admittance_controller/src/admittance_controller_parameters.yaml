@@ -94,6 +94,11 @@ admittance_controller:
         one_of<>: [["measured", "external"]]
       }
     }
+    measured_effort_sign: {
+      type: double,
+      default_value: 1.0,
+      description: "Sign converting the hardware effort state to the rigid-body dynamics convention in measured mode. Use -1.0 for hardware, such as Kortex, that reports the opposite actuator-torque sign."
+    }
     acceleration_filter_coefficient: {
       type: double,
       default_value: 0.1,

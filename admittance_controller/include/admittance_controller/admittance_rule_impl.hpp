@@ -172,7 +172,7 @@ bool AdmittanceRule::update_pinocchio_kinematics(const std::vector<double> & pos
     else if (joint.nq() == 2)
     {
       // Pinocichio stores an unbounded revolute joint as [cos(theta), sin(theta)].
-      pinocchio_q_[configuration_index] = std::cos(positions[ndex]);
+      pinocchio_q_[configuration_index] = std::cos(positions[index]);
       pinocchio_q_[configuration_index + 1] = std::sin(positions[index]);
     }
     else
@@ -523,10 +523,13 @@ bool AdmittanceRule::estimate_wrench_from_joint_efforts(
     {
       return false;
     }
+    const double measured_effort_sign =
+      parameters_.joint_effort_wrench_estimator.measured_effort_sign;
     for (size_t index = 0; index < num_joints_; ++index)
     {
       const Eigen::Index controller_index = static_cast<Eigen::Index>(index);
-      external_tau[controller_index] = terms.total[controller_index] - measured_tau[controller_index];
+      external_tau[controller_index] =
+        terms.total[controller_index] - measured_effort_sign * measured_tau[controller_index];
     }
   }
 
