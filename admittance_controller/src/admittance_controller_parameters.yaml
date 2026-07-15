@@ -16,6 +16,11 @@ admittance_controller:
       description: "Specifies which command interfaces the controller will claim.",
       read_only: true
     }
+  state_only: {
+    type: bool,
+    default_value: false,
+    description: "Run the wrench estimator without claiming or writing hardware command interfaces."
+  }
 
   state_interfaces:
     {

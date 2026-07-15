@@ -98,6 +98,11 @@ controller_interface::CallbackReturn AdmittanceController::on_init()
 controller_interface::InterfaceConfiguration AdmittanceController::command_interface_configuration()
   const
 {
+  if (admittance_->parameters_.state_only)
+  {
+    return {controller_interface::interface_configuration_type::NONE, {}};
+  }
+
   std::vector<std::string> command_interfaces_config_names;
   for (const auto & interface : admittance_->parameters_.command_interfaces)
   {
@@ -251,13 +256,14 @@ controller_interface::CallbackReturn AdmittanceController::on_configure(
     }
   }
 
-  has_position_command_interface_ = contains_interface_type(
+  has_position_command_interface_ = !admittance_->parameters_.state_only && contains_interface_type(
     admittance_->parameters_.command_interfaces, hardware_interface::HW_IF_POSITION);
-  has_velocity_command_interface_ = contains_interface_type(
+  has_velocity_command_interface_ = !admittance_->parameters_.state_only && contains_interface_type(
     admittance_->parameters_.command_interfaces, hardware_interface::HW_IF_VELOCITY);
-  has_acceleration_command_interface_ = contains_interface_type(
-    admittance_->parameters_.command_interfaces, hardware_interface::HW_IF_ACCELERATION);
-  has_effort_command_interface_ = contains_interface_type(
+  has_acceleration_command_interface_ =
+    !admittance_->parameters_.state_only && contains_interface_type(
+      admittance_->parameters_.command_interfaces, hardware_interface::HW_IF_ACCELERATION);
+  has_effort_command_interface_ = !admittance_->parameters_.state_only && contains_interface_type(
     admittance_->parameters_.command_interfaces, hardware_interface::HW_IF_EFFORT);
 
   // Check if only allowed interface types are used and initialize storage to avoid memory
@@ -376,6 +382,10 @@ controller_interface::CallbackReturn AdmittanceController::on_activate(
   }
   for (const auto & interface : admittance_->parameters_.command_interfaces)
   {
+    if (admittance_->parameters_.state_only)
+    {
+      break;
+    }
     auto it =
       std::find(allowed_interface_types_.begin(), allowed_interface_types_.end(), interface);
     auto index = static_cast<size_t>(std::distance(allowed_interface_types_.begin(), it));
