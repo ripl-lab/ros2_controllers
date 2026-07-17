@@ -179,6 +179,11 @@ public:
     const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
     const Eigen::VectorXd & acceleration, JointTorqueTerms & terms);
 
+  /// Compute the realtime inverse-dynamics torque using RNEA plus viscous damping.
+  bool compute_joint_model_torque(
+    const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+    const Eigen::VectorXd & acceleration, Eigen::VectorXd & model_torque);
+
   /// Calculate a base-aligned frame placement and Jacobian in controller joint order.
   bool calculate_frame_kinematics(
     const std::vector<double> & positions, const std::string & frame_name,
@@ -246,6 +251,8 @@ protected:
   Eigen::VectorXd pinocchio_q_;
   Eigen::VectorXd pinocchio_v_;
   Eigen::VectorXd pinocchio_a_;
+  std::vector<double> cached_kinematics_positions_;
+  bool kinematics_cache_valid_ = false;
   Eigen::VectorXd previous_velocity_;
   Eigen::VectorXd filtered_acceleration_;
   bool have_previous_velocity_ = false;

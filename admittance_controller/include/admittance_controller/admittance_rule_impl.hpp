@@ -33,6 +33,7 @@
 #include <pinocchio/algorithm/model.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/parsers/urdf.hpp>
+#include <pinocchio/spatial/explog.hpp>
 #include "rclcpp/duration.hpp"
 #include "rclcpp/utilities.hpp"
 
@@ -180,9 +181,14 @@ bool AdmittanceRule::update_pinocchio_kinematics(const std::vector<double> & pos
       return false;
     }
   }
-  pinocchio::forwardKinematics(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
+  if (kinematics_cache_valid_ && positions == cached_kinematics_positions_)
+  {
+    return true;
+  }
   pinocchio::computeJointJacobians(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
   pinocchio::updateFramePlacements(pinocchio_model_, *pinocchio_data_);
+  cached_kinematics_positions_ = positions;
+  kinematics_cache_valid_ = true;
   return true;
 }
 
@@ -281,6 +287,8 @@ bool AdmittanceRule::calculate_frame_kinematics(
 
 controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
 {
+  kinematics_cache_valid_ = false;
+  cached_kinematics_positions_.clear();
   // reset state message fields
   state_message_.joint_state.name.assign(num_joints, "");
   state_message_.joint_state.position.assign(num_joints, 0);
@@ -368,8 +376,13 @@ bool AdmittanceRule::compute_joint_torque_terms(
 {
   if (current_joint_state.positions.size() != num_joints_ ||
       current_joint_state.velocities.size() != num_joints_ ||
-      acceleration.size() != static_cast<Eigen::Index>(num_joints_) ||
-      !update_pinocchio_kinematics(current_joint_state.positions))
+      acceleration.size() != static_cast<Eigen::Index>(num_joints_))
+  {
+    return false;
+  }
+
+  Eigen::VectorXd model_inverse_dynamics;
+  if (!compute_joint_model_torque(current_joint_state, acceleration, model_inverse_dynamics))
   {
     return false;
   }
@@ -395,7 +408,6 @@ bool AdmittanceRule::compute_joint_torque_terms(
     pinocchio_model_, *pinocchio_data_, pinocchio_q_, pinocchio_v_);
   const Eigen::VectorXd model_gravity = pinocchio::computeGeneralizedGravity(
     pinocchio_model_, *pinocchio_data_, pinocchio_q_);
-
   const Eigen::Index joint_count = static_cast<Eigen::Index>(num_joints_);
   terms.mass.resize(joint_count, joint_count);
   terms.coriolis.resize(joint_count, joint_count);
@@ -425,15 +437,57 @@ bool AdmittanceRule::compute_joint_torque_terms(
     }
   }
 
-  Eigen::VectorXd controller_velocity(joint_count);
+  terms.total.resize(joint_count);
   for (size_t index = 0; index < num_joints_; ++index)
   {
-    controller_velocity[static_cast<Eigen::Index>(index)] = current_joint_state.velocities[index];
+    const Eigen::Index controller_index = static_cast<Eigen::Index>(index);
+    terms.total[controller_index] = model_inverse_dynamics[controller_index];
   }
-  terms.total = terms.mass * acceleration + terms.coriolis * controller_velocity +
-    terms.gravity + terms.viscous;
   return terms.mass.allFinite() && terms.coriolis.allFinite() && terms.gravity.allFinite() &&
          terms.viscous.allFinite() && terms.total.allFinite();
+}
+
+bool AdmittanceRule::compute_joint_model_torque(
+  const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+  const Eigen::VectorXd & acceleration, Eigen::VectorXd & model_torque)
+{
+  if (current_joint_state.positions.size() != num_joints_ ||
+      current_joint_state.velocities.size() != num_joints_ ||
+      acceleration.size() != static_cast<Eigen::Index>(num_joints_) ||
+      !update_pinocchio_kinematics(current_joint_state.positions))
+  {
+    return false;
+  }
+  pinocchio_v_.setZero();
+  pinocchio_a_.setZero();
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    if (!std::isfinite(current_joint_state.velocities[index]) ||
+        !std::isfinite(acceleration[static_cast<Eigen::Index>(index)]))
+    {
+      return false;
+    }
+    const Eigen::Index model_index = controller_velocity_indices_[index];
+    pinocchio_v_[model_index] = current_joint_state.velocities[index];
+    pinocchio_a_[model_index] = acceleration[static_cast<Eigen::Index>(index)];
+  }
+  const Eigen::VectorXd inverse_dynamics = pinocchio::rnea(
+    pinocchio_model_, *pinocchio_data_, pinocchio_q_, pinocchio_v_, pinocchio_a_);
+  const auto & damping_override = parameters_.joint_effort_wrench_estimator.joint_viscous_damping;
+  if (!damping_override.empty() && damping_override.size() != num_joints_)
+  {
+    return false;
+  }
+  model_torque.resize(static_cast<Eigen::Index>(num_joints_));
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    const Eigen::Index model_index = controller_velocity_indices_[index];
+    const double damping = damping_override.empty() ? pinocchio_model_.damping[model_index]
+                                                     : damping_override[index];
+    model_torque[static_cast<Eigen::Index>(index)] =
+      inverse_dynamics[model_index] + damping * pinocchio_v_[model_index];
+  }
+  return model_torque.allFinite();
 }
 
 bool AdmittanceRule::estimate_wrench_from_joint_efforts(
@@ -518,8 +572,8 @@ bool AdmittanceRule::estimate_wrench_from_joint_efforts(
   Eigen::VectorXd external_tau = measured_tau;
   if (parameters_.joint_effort_wrench_estimator.effort_mode == "measured")
   {
-    JointTorqueTerms terms;
-    if (!compute_joint_torque_terms(current_joint_state, controller_acceleration, terms))
+    Eigen::VectorXd model_torque;
+    if (!compute_joint_model_torque(current_joint_state, controller_acceleration, model_torque))
     {
       return false;
     }
@@ -529,7 +583,7 @@ bool AdmittanceRule::estimate_wrench_from_joint_efforts(
     {
       const Eigen::Index controller_index = static_cast<Eigen::Index>(index);
       external_tau[controller_index] =
-        terms.total[controller_index] - measured_effort_sign * measured_tau[controller_index];
+        model_torque[controller_index] - measured_effort_sign * measured_tau[controller_index];
     }
   }
 
@@ -693,9 +747,8 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
     desired_trans_base_ft.translation() - admittance_state.ref_trans_base_ft.translation();
   auto R_ref = admittance_state.ref_trans_base_ft.rotation();
   auto R_desired = desired_trans_base_ft.rotation();
-  auto R = R_desired * R_ref.transpose();
-  auto angle_axis = Eigen::AngleAxisd(R);
-  X.block<3, 1>(3, 0) = angle_axis.angle() * angle_axis.axis();
+  const Eigen::Matrix3d rotation_error = R_desired * R_ref.transpose();
+  X.block<3, 1>(3, 0) = pinocchio::log3(rotation_error);
 
   // get admittance relative velocity
   auto X_dot = Eigen::Matrix<double, 6, 1>(admittance_state.admittance_velocity.data());
