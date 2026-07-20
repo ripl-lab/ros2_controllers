@@ -238,7 +238,8 @@ bool AdmittanceRule::get_frame_jacobian(
 
 bool AdmittanceRule::cartesian_to_joint_delta(
   const Eigen::VectorXd & positions, const Eigen::Matrix<double, 6, 1> & cartesian,
-  const std::string & frame_name, Eigen::VectorXd & joints)
+  const std::string & frame_name, Eigen::VectorXd & joints,
+  const Eigen::VectorXd * nullspace_acceleration)
 {
   std::vector<double> position_vector(
     positions.data(), positions.data() + positions.size());
@@ -254,7 +255,20 @@ bool AdmittanceRule::cartesian_to_joint_delta(
   const double alpha = std::max(0.0, parameters_.kinematics.alpha);
   const Eigen::Matrix<double, 6, 6> regularized = jacobian * jacobian.transpose() +
     alpha * alpha * Eigen::Matrix<double, 6, 6>::Identity();
-  joints = jacobian.transpose() * regularized.ldlt().solve(cartesian);
+  const Eigen::Matrix<double, Eigen::Dynamic, 6> pseudoinverse =
+    jacobian.transpose() * regularized.ldlt().solve(
+      Eigen::Matrix<double, 6, 6>::Identity());
+  joints = pseudoinverse * cartesian;
+  if (nullspace_acceleration != nullptr)
+  {
+    if (nullspace_acceleration->size() != jacobian.cols())
+    {
+      return false;
+    }
+    const Eigen::MatrixXd nullspace_projector =
+      Eigen::MatrixXd::Identity(jacobian.cols(), jacobian.cols()) - pseudoinverse * jacobian;
+    joints += nullspace_projector * (*nullspace_acceleration);
+  }
   return joints.allFinite();
 }
 
@@ -749,6 +763,9 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   auto R_desired = desired_trans_base_ft.rotation();
   const Eigen::Matrix3d rotation_error = R_desired * R_ref.transpose();
   X.block<3, 1>(3, 0) = pinocchio::log3(rotation_error);
+  admittance_state.admittance_position.setIdentity();
+  admittance_state.admittance_position.translation() = X.block<3, 1>(0, 0);
+  admittance_state.admittance_position.linear() = rotation_error;
 
   // get admittance relative velocity
   auto X_dot = Eigen::Matrix<double, 6, 1>(admittance_state.admittance_velocity.data());
@@ -774,9 +791,20 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
     X_ddot = X_ddot.cwiseMax(-max_cartesian_acceleration)
                .cwiseMin(max_cartesian_acceleration);
   }
+  Eigen::VectorXd nullspace_acceleration = Eigen::VectorXd::Zero(
+    admittance_state.joint_pos.size());
+  const double nullspace_stiffness = parameters_.admittance.nullspace_stiffness;
+  if (nullspace_stiffness > 0.0)
+  {
+    const double nullspace_damping = 2.0 * parameters_.admittance.nullspace_damping_ratio *
+      std::sqrt(nullspace_stiffness);
+    nullspace_acceleration = -nullspace_stiffness * admittance_state.joint_pos -
+      nullspace_damping * admittance_state.joint_vel;
+  }
   success &= cartesian_to_joint_delta(
     admittance_state.current_joint_pos, X_ddot, admittance_state.ft_sensor_frame,
-    admittance_state.joint_acc);
+    admittance_state.joint_acc,
+    nullspace_stiffness > 0.0 ? &nullspace_acceleration : nullptr);
 
   // add damping if cartesian velocity falls below threshold
   for (int64_t i = 0; i < admittance_state.joint_acc.size(); ++i)

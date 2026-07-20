@@ -193,6 +193,18 @@ admittance_controller:
         gt_eq: [ 0.0 ]
       }
     }
+    nullspace_stiffness: {
+      type: double,
+      default_value: 0.0,
+      description: "Joint-posture stiffness projected into the Cartesian Jacobian null space, in s^-2. Zero disables posture restoration.",
+      validation: { gt_eq: [0.0] }
+    }
+    nullspace_damping_ratio: {
+      type: double,
+      default_value: 1.0,
+      description: "Damping ratio for null-space posture restoration.",
+      validation: { gt_eq: [0.0] }
+    }
     state_synchronization: {
       type: bool,
       default_value: true,

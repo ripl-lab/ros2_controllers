@@ -68,6 +68,7 @@ struct AdmittanceState
     mass_inv.setZero();
     stiffness.setZero();
     selected_axes.setZero();
+    admittance_position.setIdentity();
     auto idx = static_cast<Eigen::Index>(num_joints);
     current_joint_pos = Eigen::VectorXd::Zero(idx);
     joint_pos = Eigen::VectorXd::Zero(idx);
@@ -239,7 +240,8 @@ protected:
     const std::string & frame_name, Eigen::Matrix<double, 6, Eigen::Dynamic> & jacobian);
   bool cartesian_to_joint_delta(
     const Eigen::VectorXd & positions, const Eigen::Matrix<double, 6, 1> & cartesian,
-    const std::string & frame_name, Eigen::VectorXd & joints);
+    const std::string & frame_name, Eigen::VectorXd & joints,
+    const Eigen::VectorXd * nullspace_acceleration = nullptr);
   bool joint_to_cartesian_delta(
     const Eigen::VectorXd & positions, const Eigen::VectorXd & joints,
     const std::string & frame_name, Eigen::Matrix<double, 6, 1> & cartesian);

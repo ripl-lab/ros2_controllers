@@ -362,6 +362,13 @@ TEST_F(AdmittanceControllerTest, check_frame_ids_in_controller_state)
   ASSERT_EQ(
     msg.admittance_position.header.frame_id, controller_->admittance_->parameters_.kinematics.base);
   ASSERT_EQ(msg.admittance_position.child_frame_id, "admittance_offset");
+  EXPECT_TRUE(std::isfinite(msg.admittance_position.transform.translation.x));
+  EXPECT_TRUE(std::isfinite(msg.admittance_position.transform.translation.y));
+  EXPECT_TRUE(std::isfinite(msg.admittance_position.transform.translation.z));
+  EXPECT_TRUE(std::isfinite(msg.admittance_position.transform.rotation.x));
+  EXPECT_TRUE(std::isfinite(msg.admittance_position.transform.rotation.y));
+  EXPECT_TRUE(std::isfinite(msg.admittance_position.transform.rotation.z));
+  EXPECT_TRUE(std::isfinite(msg.admittance_position.transform.rotation.w));
 }
 
 TEST_F(AdmittanceControllerTest, pinocchio_model_terms_are_composed_explicitly)
