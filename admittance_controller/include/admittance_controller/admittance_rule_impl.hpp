@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -94,6 +95,11 @@ bool AdmittanceRule::initialize_pinocchio_model(const std::string & robot_descri
       full_model, joints_to_lock, pinocchio::neutral(full_model));
     controller_joint_ids_.clear();
     controller_velocity_indices_.clear();
+    controller_position_lower_limits_ = Eigen::VectorXd::Constant(
+      static_cast<Eigen::Index>(num_joints_), -std::numeric_limits<double>::infinity());
+    controller_position_upper_limits_ = Eigen::VectorXd::Constant(
+      static_cast<Eigen::Index>(num_joints_), std::numeric_limits<double>::infinity());
+    size_t controller_index = 0;
     for (const auto & joint_name : parameters_.joints)
     {
       if (!pinocchio_model_.existJointName(joint_name))
@@ -116,6 +122,17 @@ bool AdmittanceRule::initialize_pinocchio_model(const std::string & robot_descri
       }
       controller_joint_ids_.push_back(joint_id);
       controller_velocity_indices_.push_back(pinocchio_model_.joints[joint_id].idx_v());
+      // nq == 2 is Pinocchio's representation of an unbounded revolute joint.
+      // Only scalar, bounded joints have meaningful URDF position limits.
+      if (joint_nq == 1)
+      {
+        const auto position_index = pinocchio_model_.joints[joint_id].idx_q();
+        controller_position_lower_limits_[static_cast<Eigen::Index>(controller_index)] =
+          pinocchio_model_.lowerPositionLimit[position_index];
+        controller_position_upper_limits_[static_cast<Eigen::Index>(controller_index)] =
+          pinocchio_model_.upperPositionLimit[position_index];
+      }
+      ++controller_index;
     }
 
     const std::vector<std::string> required_frames = {
@@ -253,10 +270,33 @@ bool AdmittanceRule::cartesian_to_joint_delta(
     return false;
   }
   const double alpha = std::max(0.0, parameters_.kinematics.alpha);
-  const Eigen::Matrix<double, 6, 6> regularized = jacobian * jacobian.transpose() +
+  Eigen::VectorXd inverse_weights = Eigen::VectorXd::Ones(jacobian.cols());
+  const double soft_zone = parameters_.admittance.joint_limit_soft_zone;
+  const double margin = parameters_.admittance.joint_limit_margin;
+  const double max_weight = parameters_.admittance.joint_limit_max_weight;
+  if (soft_zone > 0.0)
+  {
+    for (Eigen::Index i = 0; i < jacobian.cols(); ++i)
+    {
+      const double lower = controller_position_lower_limits_[i] + margin;
+      const double upper = controller_position_upper_limits_[i] - margin;
+      if (!std::isfinite(lower) || !std::isfinite(upper) || lower >= upper)
+      {
+        continue;
+      }
+      const double distance = std::min(positions[i] - lower, upper - positions[i]);
+      const double normalized = std::clamp(distance / soft_zone, 0.0, 1.0);
+      const double proximity = 1.0 - normalized;
+      const double weight = 1.0 + (max_weight - 1.0) * proximity * proximity;
+      inverse_weights[i] = 1.0 / weight;
+    }
+  }
+  const Eigen::MatrixXd weighted_jacobian_transpose =
+    inverse_weights.asDiagonal() * jacobian.transpose();
+  const Eigen::Matrix<double, 6, 6> regularized = jacobian * weighted_jacobian_transpose +
     alpha * alpha * Eigen::Matrix<double, 6, 6>::Identity();
   const Eigen::Matrix<double, Eigen::Dynamic, 6> pseudoinverse =
-    jacobian.transpose() * regularized.ldlt().solve(
+    weighted_jacobian_transpose * regularized.ldlt().solve(
       Eigen::Matrix<double, 6, 6>::Identity());
   joints = pseudoinverse * cartesian;
   if (nullspace_acceleration != nullptr)
@@ -330,6 +370,9 @@ controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
   wrench_world_.setZero();
   end_effector_weight_.setZero();
   have_previous_velocity_ = false;
+  move_and_stay_quiet_time_ = 0.0;
+  move_and_stay_latched_ = false;
+  latched_nullspace_offset_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
   if (filtered_acceleration_.size() > 0)
   {
     filtered_acceleration_.setZero();
@@ -354,13 +397,20 @@ void AdmittanceRule::apply_parameters_update()
   vec_to_eigen(parameters_.admittance.stiffness, admittance_state_.stiffness);
   vec_to_eigen(parameters_.admittance.selected_axes, admittance_state_.selected_axes);
 
+  const auto & explicit_damping = parameters_.admittance.damping;
+  if (!explicit_damping.empty() && explicit_damping.size() != NUM_CARTESIAN_DOF)
+  {
+    throw std::runtime_error("admittance.damping must be empty or contain exactly six values");
+  }
+
   for (size_t i = 0; i < NUM_CARTESIAN_DOF; ++i)
   {
     auto idx = static_cast<Eigen::Index>(i);
     admittance_state_.mass_inv[idx] = 1.0 / parameters_.admittance.mass[i];
-    admittance_state_.damping[idx] =
-      parameters_.admittance.damping_ratio[i] * 2 *
-      sqrt(admittance_state_.mass[idx] * admittance_state_.stiffness[idx]);
+    admittance_state_.damping[idx] = explicit_damping.empty()
+      ? parameters_.admittance.damping_ratio[i] * 2 *
+          sqrt(admittance_state_.mass[idx] * admittance_state_.stiffness[idx])
+      : explicit_damping[i];
   }
 }
 
@@ -669,6 +719,7 @@ controller_interface::return_type AdmittanceRule::update(
 
   // Compute admittance control law
   vec_to_eigen(current_joint_state.positions, admittance_state_.current_joint_pos);
+  vec_to_eigen(reference_joint_state.positions, admittance_state_.reference_joint_pos);
   if (parameters_.admittance.state_synchronization)
   {
     for (size_t i = 0; i < num_joints_; ++i)
@@ -778,6 +829,59 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   F_control.block<3, 1>(0, 0) = rot_base_control.transpose() * F_base.block<3, 1>(0, 0);
   F_control.block<3, 1>(3, 0) = rot_base_control.transpose() * F_base.block<3, 1>(3, 0);
   F_control = F_control.cwiseProduct(admittance_state.selected_axes);
+
+  if (parameters_.admittance.move_and_stay.enabled)
+  {
+    bool wrench_is_quiet = true;
+    for (Eigen::Index i = 0; i < 6; ++i)
+    {
+      const double deadband = i < 3
+        ? parameters_.admittance.move_and_stay.force_deadband[static_cast<size_t>(i)]
+        : parameters_.admittance.move_and_stay.torque_deadband[static_cast<size_t>(i - 3)];
+      const double magnitude = std::abs(F_control[i]);
+      if (magnitude <= deadband)
+      {
+        F_control[i] = 0.0;
+      }
+      else
+      {
+        F_control[i] = std::copysign(magnitude - deadband, F_control[i]);
+        wrench_is_quiet = false;
+      }
+    }
+
+    const bool velocity_is_quiet =
+      X_dot.head<3>().cwiseAbs().maxCoeff() <=
+        parameters_.admittance.move_and_stay.linear_velocity_threshold &&
+      X_dot.tail<3>().cwiseAbs().maxCoeff() <=
+        parameters_.admittance.move_and_stay.angular_velocity_threshold;
+    if (wrench_is_quiet && velocity_is_quiet)
+    {
+      move_and_stay_quiet_time_ += dt;
+      if (!move_and_stay_latched_ &&
+          move_and_stay_quiet_time_ >= parameters_.admittance.move_and_stay.settle_time)
+      {
+        admittance_state.joint_vel.setZero();
+        admittance_state.joint_acc.setZero();
+        admittance_state.admittance_velocity.setZero();
+        admittance_state.admittance_acceleration.setZero();
+        latched_nullspace_offset_ = admittance_state.joint_pos;
+        move_and_stay_latched_ = true;
+        X_dot.setZero();
+      }
+    }
+    else
+    {
+      move_and_stay_quiet_time_ = 0.0;
+      move_and_stay_latched_ = false;
+    }
+  }
+  else
+  {
+    move_and_stay_quiet_time_ = 0.0;
+    move_and_stay_latched_ = false;
+    latched_nullspace_offset_.setZero();
+  }
   F_base.block<3, 1>(0, 0) = rot_base_control * F_control.block<3, 1>(0, 0);
   F_base.block<3, 1>(3, 0) = rot_base_control * F_control.block<3, 1>(3, 0);
 
@@ -798,7 +902,9 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   {
     const double nullspace_damping = 2.0 * parameters_.admittance.nullspace_damping_ratio *
       std::sqrt(nullspace_stiffness);
-    nullspace_acceleration = -nullspace_stiffness * admittance_state.joint_pos -
+    const Eigen::VectorXd nullspace_error =
+      admittance_state.joint_pos - latched_nullspace_offset_;
+    nullspace_acceleration = -nullspace_stiffness * nullspace_error -
       nullspace_damping * admittance_state.joint_vel;
   }
   success &= cartesian_to_joint_delta(
@@ -820,6 +926,47 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
       .cwiseMax(-max_joint_acceleration).cwiseMin(max_joint_acceleration);
   }
 
+  // Smoothly suppress only motion toward a bounded physical joint limit. Motion
+  // back into the usable range remains fully available. This is applied after
+  // Cartesian and nullspace terms have been combined so neither can push a
+  // bounded joint farther outward.
+  const double joint_limit_margin = parameters_.admittance.joint_limit_margin;
+  const double joint_limit_soft_zone = parameters_.admittance.joint_limit_soft_zone;
+  for (Eigen::Index i = 0; i < admittance_state.joint_acc.size(); ++i)
+  {
+    // Never jump a joint on activation if it already starts inside the reserved
+    // margin. In that case its reference becomes the outward boundary and only
+    // motion back toward the normal usable range is allowed.
+    const double lower = std::min(
+      controller_position_lower_limits_[i] + joint_limit_margin,
+      admittance_state.reference_joint_pos[i]);
+    const double upper = std::max(
+      controller_position_upper_limits_[i] - joint_limit_margin,
+      admittance_state.reference_joint_pos[i]);
+    if (!std::isfinite(lower) || !std::isfinite(upper) || lower >= upper)
+    {
+      continue;
+    }
+    const double commanded_position =
+      admittance_state.reference_joint_pos[i] + admittance_state.joint_pos[i];
+    const bool toward_lower = admittance_state.joint_acc[i] < 0.0;
+    const double distance = toward_lower ? commanded_position - lower : upper - commanded_position;
+    if (distance <= 0.0)
+    {
+      admittance_state.joint_acc[i] = 0.0;
+      if ((toward_lower && admittance_state.joint_vel[i] < 0.0) ||
+          (!toward_lower && admittance_state.joint_vel[i] > 0.0))
+      {
+        admittance_state.joint_vel[i] = 0.0;
+      }
+    }
+    else if (joint_limit_soft_zone > 0.0 && distance < joint_limit_soft_zone)
+    {
+      const double scale = std::clamp(distance / joint_limit_soft_zone, 0.0, 1.0);
+      admittance_state.joint_acc[i] *= scale * scale * (3.0 - 2.0 * scale);
+    }
+  }
+
   // integrate motion in joint space
   admittance_state.joint_vel += (admittance_state.joint_acc) * dt;
   const double max_joint_velocity = parameters_.admittance.max_joint_velocity;
@@ -828,7 +975,61 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
     admittance_state.joint_vel = admittance_state.joint_vel
       .cwiseMax(-max_joint_velocity).cwiseMin(max_joint_velocity);
   }
+  for (Eigen::Index i = 0; i < admittance_state.joint_vel.size(); ++i)
+  {
+    const double lower = std::min(
+      controller_position_lower_limits_[i] + joint_limit_margin,
+      admittance_state.reference_joint_pos[i]);
+    const double upper = std::max(
+      controller_position_upper_limits_[i] - joint_limit_margin,
+      admittance_state.reference_joint_pos[i]);
+    if (!std::isfinite(lower) || !std::isfinite(upper) || lower >= upper)
+    {
+      continue;
+    }
+    const double commanded_position =
+      admittance_state.reference_joint_pos[i] + admittance_state.joint_pos[i];
+    const bool toward_lower = admittance_state.joint_vel[i] < 0.0;
+    const double distance = toward_lower ? commanded_position - lower : upper - commanded_position;
+    if (distance <= 0.0)
+    {
+      admittance_state.joint_vel[i] = 0.0;
+    }
+    else if (joint_limit_soft_zone > 0.0 && distance < joint_limit_soft_zone)
+    {
+      const double scale = std::clamp(distance / joint_limit_soft_zone, 0.0, 1.0);
+      admittance_state.joint_vel[i] *= scale * scale * (3.0 - 2.0 * scale);
+    }
+  }
   admittance_state.joint_pos += admittance_state.joint_vel * dt;
+
+  // The smooth avoidance above is the normal control path; this final clamp is
+  // a roundoff/integration guard at the reserved physical boundary.
+  for (Eigen::Index i = 0; i < admittance_state.joint_pos.size(); ++i)
+  {
+    const double lower = std::min(
+      controller_position_lower_limits_[i] + joint_limit_margin,
+      admittance_state.reference_joint_pos[i]);
+    const double upper = std::max(
+      controller_position_upper_limits_[i] - joint_limit_margin,
+      admittance_state.reference_joint_pos[i]);
+    if (!std::isfinite(lower) || !std::isfinite(upper) || lower >= upper)
+    {
+      continue;
+    }
+    const double desired_position =
+      admittance_state.reference_joint_pos[i] + admittance_state.joint_pos[i];
+    const double clamped_position = std::clamp(desired_position, lower, upper);
+    if (clamped_position != desired_position)
+    {
+      admittance_state.joint_pos[i] = clamped_position - admittance_state.reference_joint_pos[i];
+      if ((desired_position > upper && admittance_state.joint_vel[i] > 0.0) ||
+          (desired_position < lower && admittance_state.joint_vel[i] < 0.0))
+      {
+        admittance_state.joint_vel[i] = 0.0;
+      }
+    }
+  }
   const double max_joint_displacement = parameters_.admittance.max_joint_displacement;
   if (max_joint_displacement > 0.0)
   {

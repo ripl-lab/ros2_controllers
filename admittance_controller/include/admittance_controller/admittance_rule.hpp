@@ -71,12 +71,14 @@ struct AdmittanceState
     admittance_position.setIdentity();
     auto idx = static_cast<Eigen::Index>(num_joints);
     current_joint_pos = Eigen::VectorXd::Zero(idx);
+    reference_joint_pos = Eigen::VectorXd::Zero(idx);
     joint_pos = Eigen::VectorXd::Zero(idx);
     joint_vel = Eigen::VectorXd::Zero(idx);
     joint_acc = Eigen::VectorXd::Zero(idx);
   }
 
   Eigen::VectorXd current_joint_pos;
+  Eigen::VectorXd reference_joint_pos;
   Eigen::VectorXd joint_pos;
   Eigen::VectorXd joint_vel;
   Eigen::VectorXd joint_acc;
@@ -250,6 +252,8 @@ protected:
   std::unique_ptr<pinocchio::Data> pinocchio_data_;
   std::vector<pinocchio::JointIndex> controller_joint_ids_;
   std::vector<Eigen::Index> controller_velocity_indices_;
+  Eigen::VectorXd controller_position_lower_limits_;
+  Eigen::VectorXd controller_position_upper_limits_;
   Eigen::VectorXd pinocchio_q_;
   Eigen::VectorXd pinocchio_v_;
   Eigen::VectorXd pinocchio_a_;
@@ -258,6 +262,9 @@ protected:
   Eigen::VectorXd previous_velocity_;
   Eigen::VectorXd filtered_acceleration_;
   bool have_previous_velocity_ = false;
+  double move_and_stay_quiet_time_ = 0.0;
+  bool move_and_stay_latched_ = false;
+  Eigen::VectorXd latched_nullspace_offset_;
 
   // filtered wrench in world frame
   Eigen::Matrix<double, 6, 1> wrench_world_;

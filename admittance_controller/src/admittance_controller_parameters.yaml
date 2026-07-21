@@ -177,6 +177,12 @@ admittance_controller:
         fixed_size<>: 6
       }
     }
+    damping: {
+      type: double_array,
+      default_value: [],
+      description: "Optional explicit Cartesian damping [x, y, z, rx, ry, rz]. When empty, damping is derived from mass, stiffness, and damping_ratio.",
+      validation: { element_bounds<>: [0.0, 100000000.0] }
+    }
     stiffness: {
       type: double_array,
       description: "Specifies the stiffness values for x, y, z, rx, ry, and rz used in the admittance calculation.",
@@ -205,6 +211,60 @@ admittance_controller:
       description: "Damping ratio for null-space posture restoration.",
       validation: { gt_eq: [0.0] }
     }
+    joint_limit_margin: {
+      type: double,
+      default_value: 0.1745329252,
+      description: "Reserved distance from each bounded URDF joint limit in radians. Continuous joints are ignored.",
+      validation: { gt_eq: [0.0] }
+    }
+    joint_limit_soft_zone: {
+      type: double,
+      default_value: 0.35,
+      description: "Distance over which bounded joints are progressively discouraged from approaching their reserved joint-limit margin, in radians. Zero disables weighting.",
+      validation: { gt_eq: [0.0] }
+    }
+    joint_limit_max_weight: {
+      type: double,
+      default_value: 100.0,
+      description: "Maximum inverse-kinematics penalty for a bounded joint at its reserved limit.",
+      validation: { gt_eq: [1.0] }
+    }
+    move_and_stay:
+      enabled: {
+        type: bool,
+        default_value: false,
+        description: "Use force deadbands and latch the stopped joint posture as the new nullspace target."
+      }
+      force_deadband: {
+        type: double_array,
+        default_value: [2.0, 2.0, 2.0],
+        description: "Translational force deadband [x, y, z] in newtons.",
+        validation: { fixed_size<>: 3, element_bounds<>: [0.0, 1000000.0] }
+      }
+      torque_deadband: {
+        type: double_array,
+        default_value: [0.2, 0.2, 0.2],
+        description: "Rotational torque deadband [rx, ry, rz] in newton-metres.",
+        validation: { fixed_size<>: 3, element_bounds<>: [0.0, 1000000.0] }
+      }
+      settle_time: {
+        type: double,
+        default_value: 0.25,
+        description: "Continuous quiet period required before latching the current posture, in seconds.",
+        validation: { gt_eq: [0.0] }
+      }
+      linear_velocity_threshold: {
+        type: double,
+        default_value: 0.005,
+        description: "Maximum absolute Cartesian linear velocity for latching, in metres per second.",
+        validation: { gt_eq: [0.0] }
+      }
+      angular_velocity_threshold: {
+        type: double,
+        default_value: 0.02,
+        description: "Maximum absolute Cartesian angular velocity for latching, in radians per second.",
+        validation: { gt_eq: [0.0] }
+      }
     state_synchronization: {
       type: bool,
       default_value: true,
@@ -236,8 +296,8 @@ admittance_controller:
     }
     max_joint_displacement: {
       type: double,
-      default_value: 0.5,
-      description: "Per-joint displacement from the reference in radians. Zero disables the limit.",
+      default_value: 0.0,
+      description: "Legacy per-joint displacement from the reference in radians. Zero uses only physical URDF joint-limit avoidance.",
       validation: { gt_eq: [0.0] }
     }
 

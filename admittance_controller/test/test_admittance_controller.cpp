@@ -156,6 +156,28 @@ TEST_F(AdmittanceControllerTest, all_parameters_set_configure_success)
       admittance_stiffness_.begin(), admittance_stiffness_.end()));
 }
 
+TEST_F(AdmittanceControllerTest, explicit_damping_supports_zero_stiffness)
+{
+  const std::vector<double> damping = {80.0, 80.0, 80.0, 15.0, 15.0, 15.0};
+  const std::vector<double> zero_stiffness(6, 0.0);
+  const auto overrides = {
+    rclcpp::Parameter("admittance.damping", damping),
+    rclcpp::Parameter("admittance.stiffness", zero_stiffness),
+    rclcpp::Parameter("admittance.move_and_stay.enabled", true)};
+
+  ASSERT_EQ(
+    SetUpController("test_admittance_controller", overrides),
+    controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+
+  const auto & state = controller_->rule().get_controller_state();
+  ASSERT_EQ(state.damping.data.size(), damping.size());
+  for (size_t i = 0; i < damping.size(); ++i)
+  {
+    EXPECT_DOUBLE_EQ(state.damping.data[i], damping[i]);
+  }
+}
+
 TEST_F(AdmittanceControllerTest, check_interfaces)
 {
   SetUpController();
