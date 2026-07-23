@@ -832,42 +832,55 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
 
   if (parameters_.admittance.move_and_stay.enabled)
   {
+    constexpr double kRestartThresholdScale = 1.25;
     bool wrench_is_quiet = true;
     for (Eigen::Index i = 0; i < 6; ++i)
     {
-      const double deadband = i < 3
+      const double release_threshold = i < 3
         ? parameters_.admittance.move_and_stay.force_deadband[static_cast<size_t>(i)]
         : parameters_.admittance.move_and_stay.torque_deadband[static_cast<size_t>(i - 3)];
+      // Once stopped, require a meaningfully larger wrench to start moving again.
+      // This hysteresis prevents residual-wrench noise near the release threshold
+      // from repeatedly toggling between the moving and stopped states.
+      const double motion_threshold =
+        move_and_stay_latched_ ? kRestartThresholdScale * release_threshold : release_threshold;
       const double magnitude = std::abs(F_control[i]);
-      if (magnitude <= deadband)
+      if (magnitude <= motion_threshold)
       {
         F_control[i] = 0.0;
       }
       else
       {
-        F_control[i] = std::copysign(magnitude - deadband, F_control[i]);
+        // The threshold is only a contact-release detector. Do not subtract it
+        // from an active wrench: the full operator-applied wrench drives motion.
         wrench_is_quiet = false;
       }
     }
 
-    const bool velocity_is_quiet =
-      X_dot.head<3>().cwiseAbs().maxCoeff() <=
-        parameters_.admittance.move_and_stay.linear_velocity_threshold &&
-      X_dot.tail<3>().cwiseAbs().maxCoeff() <=
-        parameters_.admittance.move_and_stay.angular_velocity_threshold;
-    if (wrench_is_quiet && velocity_is_quiet)
+    if (wrench_is_quiet)
     {
       move_and_stay_quiet_time_ += dt;
       if (!move_and_stay_latched_ &&
           move_and_stay_quiet_time_ >= parameters_.admittance.move_and_stay.settle_time)
       {
+        // Contact has been released. Preserve the current posture; the hold
+        // block below clears virtual momentum on this and every later update.
+        latched_nullspace_offset_ = admittance_state.joint_pos;
+        move_and_stay_latched_ = true;
+      }
+      if (move_and_stay_latched_)
+      {
+        // state_synchronization refreshes measured velocity before every call to
+        // this function. A one-shot reset therefore allows velocity and
+        // nullspace acceleration to re-enter on the next update and causes a
+        // slow post-release drift. While released, make this a true hold state:
+        // continuously preserve the latched command and bypass integration.
+        admittance_state.joint_pos = latched_nullspace_offset_;
         admittance_state.joint_vel.setZero();
         admittance_state.joint_acc.setZero();
         admittance_state.admittance_velocity.setZero();
         admittance_state.admittance_acceleration.setZero();
-        latched_nullspace_offset_ = admittance_state.joint_pos;
-        move_and_stay_latched_ = true;
-        X_dot.setZero();
+        return success;
       }
     }
     else

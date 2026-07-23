@@ -233,36 +233,24 @@ admittance_controller:
       enabled: {
         type: bool,
         default_value: false,
-        description: "Use force deadbands and latch the stopped joint posture as the new nullspace target."
+        description: "Use release thresholds to stop virtual motion and latch the released joint posture as the new nullspace target."
       }
       force_deadband: {
         type: double_array,
         default_value: [2.0, 2.0, 2.0],
-        description: "Translational force deadband [x, y, z] in newtons.",
+        description: "Translational contact-release thresholds [x, y, z] in newtons. Active force above a threshold is not reduced.",
         validation: { fixed_size<>: 3, element_bounds<>: [0.0, 1000000.0] }
       }
       torque_deadband: {
         type: double_array,
         default_value: [0.2, 0.2, 0.2],
-        description: "Rotational torque deadband [rx, ry, rz] in newton-metres.",
+        description: "Rotational contact-release thresholds [rx, ry, rz] in newton-metres. Active torque above a threshold is not reduced.",
         validation: { fixed_size<>: 3, element_bounds<>: [0.0, 1000000.0] }
       }
       settle_time: {
         type: double,
-        default_value: 0.25,
-        description: "Continuous quiet period required before latching the current posture, in seconds.",
-        validation: { gt_eq: [0.0] }
-      }
-      linear_velocity_threshold: {
-        type: double,
-        default_value: 0.005,
-        description: "Maximum absolute Cartesian linear velocity for latching, in metres per second.",
-        validation: { gt_eq: [0.0] }
-      }
-      angular_velocity_threshold: {
-        type: double,
-        default_value: 0.02,
-        description: "Maximum absolute Cartesian angular velocity for latching, in radians per second.",
+        default_value: 0.05,
+        description: "Continuous released-wrench debounce before clearing virtual momentum and latching, in seconds.",
         validation: { gt_eq: [0.0] }
       }
     state_synchronization: {
