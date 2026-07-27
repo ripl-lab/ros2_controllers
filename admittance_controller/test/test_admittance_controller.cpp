@@ -546,6 +546,133 @@ TEST_F(AdmittanceControllerTest, momentum_observer_resets_after_invalid_period)
   EXPECT_TRUE(std::isfinite(estimate.torque.z));
 }
 
+TEST_F(AdmittanceControllerTest, spring_velocity_accumulates_inside_tracking_error_band)
+{
+  const auto overrides = {
+    rclcpp::Parameter("gravity_compensation.CoG.force", 0.0),
+    rclcpp::Parameter("ft_sensor.filter_coefficient", 1.0),
+    rclcpp::Parameter("admittance.state_synchronization", true),
+    rclcpp::Parameter("admittance.max_tracking_error", 1.0),
+    rclcpp::Parameter("admittance.joint_damping", 0.0)};
+  ASSERT_EQ(
+    SetUpController("test_admittance_controller", overrides),
+    controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+
+  auto & rule = controller_->rule();
+  trajectory_msgs::msg::JointTrajectoryPoint reference;
+  reference.positions = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
+  reference.velocities.assign(joint_names_.size(), 0.0);
+  reference.accelerations.assign(joint_names_.size(), 0.0);
+  auto current = reference;
+  current.positions[0] += 0.05;
+  geometry_msgs::msg::Wrench zero_wrench;
+  auto desired = reference;
+  const auto period = rclcpp::Duration::from_seconds(0.001);
+
+  ASSERT_EQ(
+    rule.update(current, zero_wrench, reference, period, desired),
+    controller_interface::return_type::OK);
+  const Eigen::VectorXd first_velocity = Eigen::Map<const Eigen::VectorXd>(
+    rule.get_controller_state().joint_state.velocity.data(), joint_names_.size());
+  ASSERT_GT(first_velocity.norm(), 0.0);
+
+  ASSERT_EQ(
+    rule.update(current, zero_wrench, reference, period, desired),
+    controller_interface::return_type::OK);
+  const Eigen::VectorXd second_velocity = Eigen::Map<const Eigen::VectorXd>(
+    rule.get_controller_state().joint_state.velocity.data(), joint_names_.size());
+
+  // The measured velocity remains zero, but the virtual spring velocity must
+  // retain the first update and continue integrating on the second.
+  EXPECT_GT(second_velocity.norm(), 1.5 * first_velocity.norm());
+}
+
+TEST_F(AdmittanceControllerTest, excessive_tracking_error_resynchronizes_velocity_once)
+{
+  const auto overrides = {
+    rclcpp::Parameter("gravity_compensation.CoG.force", 0.0),
+    rclcpp::Parameter("ft_sensor.filter_coefficient", 1.0),
+    rclcpp::Parameter("admittance.state_synchronization", true),
+    rclcpp::Parameter("admittance.max_tracking_error", 0.01),
+    rclcpp::Parameter("admittance.joint_damping", 0.0)};
+  ASSERT_EQ(
+    SetUpController("test_admittance_controller", overrides),
+    controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+
+  auto & rule = controller_->rule();
+  trajectory_msgs::msg::JointTrajectoryPoint reference;
+  reference.positions = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
+  reference.velocities.assign(joint_names_.size(), 0.0);
+  reference.accelerations.assign(joint_names_.size(), 0.0);
+  auto current = reference;
+  current.positions[0] += 0.4;
+  current.velocities[0] = 0.12;
+  geometry_msgs::msg::Wrench zero_wrench;
+  auto desired = reference;
+
+  ASSERT_EQ(
+    rule.update(
+      current, zero_wrench, reference, rclcpp::Duration::from_seconds(1e-9), desired),
+    controller_interface::return_type::OK);
+  const auto & state = rule.get_controller_state().joint_state;
+
+  // The virtual position is pulled to one tracking-error band behind the
+  // measured offset and velocity is copied only as part of that correction.
+  EXPECT_NEAR(state.position[0], 0.39, 1e-6);
+  EXPECT_NEAR(state.velocity[0], 0.12, 1e-6);
+}
+
+TEST_F(AdmittanceControllerTest, spring_returns_after_stationary_measured_velocity)
+{
+  const auto overrides = {
+    rclcpp::Parameter("gravity_compensation.CoG.force", 0.0),
+    rclcpp::Parameter("ft_sensor.filter_coefficient", 1.0),
+    rclcpp::Parameter("admittance.state_synchronization", true),
+    rclcpp::Parameter("admittance.max_tracking_error", 0.01)};
+  ASSERT_EQ(
+    SetUpController("test_admittance_controller", overrides),
+    controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+
+  auto & rule = controller_->rule();
+  trajectory_msgs::msg::JointTrajectoryPoint reference;
+  reference.positions = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
+  reference.velocities.assign(joint_names_.size(), 0.0);
+  reference.accelerations.assign(joint_names_.size(), 0.0);
+  auto current = reference;
+  current.positions[0] += 0.1;
+  auto desired = reference;
+  geometry_msgs::msg::Wrench zero_wrench;
+  const auto period = rclcpp::Duration::from_seconds(0.005);
+
+  ASSERT_EQ(
+    rule.update(current, zero_wrench, reference, period, desired),
+    controller_interface::return_type::OK);
+  const auto & initial_state = rule.get_controller_state().joint_state;
+  const double initial_offset_norm = Eigen::Map<const Eigen::VectorXd>(
+    initial_state.position.data(), joint_names_.size()).norm();
+  ASSERT_GT(initial_offset_norm, 0.05);
+
+  // Follow each position command while reporting a stationary measured
+  // velocity, matching the low-velocity condition that exposed the robot
+  // stall. The virtual spring velocity must still integrate and return.
+  for (size_t sample = 0; sample < 2000; ++sample)
+  {
+    current.positions = desired.positions;
+    current.velocities.assign(joint_names_.size(), 0.0);
+    ASSERT_EQ(
+      rule.update(current, zero_wrench, reference, period, desired),
+      controller_interface::return_type::OK);
+  }
+
+  const auto & final_state = rule.get_controller_state().joint_state;
+  const double final_offset_norm = Eigen::Map<const Eigen::VectorXd>(
+    final_state.position.data(), joint_names_.size()).norm();
+  EXPECT_LT(final_offset_norm, 0.1 * initial_offset_norm);
+}
+
 int main(int argc, char ** argv)
 {
   ::testing::InitGoogleTest(&argc, argv);

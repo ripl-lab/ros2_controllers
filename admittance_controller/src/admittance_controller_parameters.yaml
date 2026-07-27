@@ -264,7 +264,7 @@ admittance_controller:
     state_synchronization: {
       type: bool,
       default_value: true,
-      description: "Synchronize virtual joint offset and velocity to measured tracking state before each admittance integration step."
+      description: "Apply measured-state anti-windup when virtual-to-measured joint tracking error exceeds max_tracking_error. Velocity is resynchronized only when the position correction is applied so spring velocity can accumulate normally."
     }
     max_tracking_error: {
       type: double,

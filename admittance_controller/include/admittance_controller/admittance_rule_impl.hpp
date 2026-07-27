@@ -813,9 +813,13 @@ controller_interface::return_type AdmittanceRule::update(
       {
         admittance_state_.joint_pos[idx] = measured_offset +
           std::copysign(max_tracking_error, tracking_error);
+        // Resynchronize velocity only when anti-windup actually corrects a
+        // tracking error. Continuously replacing the virtual velocity with a
+        // near-zero measured velocity prevents spring acceleration from
+        // accumulating and can leave the robot stalled away from equilibrium.
+        admittance_state_.joint_vel[idx] =
+          current_joint_state.velocities[i] - reference_joint_state.velocities[i];
       }
-      admittance_state_.joint_vel[idx] =
-        current_joint_state.velocities[i] - reference_joint_state.velocities[i];
     }
   }
   admittance_state_.rot_base_control = admittance_transforms_.base_control_.rotation();
