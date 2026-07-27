@@ -67,6 +67,10 @@ INSTANTIATE_TEST_SUITE_P(
     std::make_tuple(
       std::string("admittance.selected_axes"),
       rclcpp::ParameterValue(std::vector<double>() = {1, 2, 3})),
+    // observer gains must be scalar or match the configured joint count
+    std::make_tuple(
+      std::string("joint_effort_wrench_estimator.observer_gains"),
+      rclcpp::ParameterValue(std::vector<double>() = {10.0, 20.0})),
     // invalid robot description.
     std::make_tuple(
       std::string("robot_description"), rclcpp::ParameterValue(std::string() = "bad_robot"))));
@@ -463,10 +467,9 @@ TEST_F(AdmittanceControllerTest, synthetic_wrench_is_recovered_in_both_effort_mo
   auto & rule = controller_->rule();
   trajectory_msgs::msg::JointTrajectoryPoint state;
   state.positions = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
-  state.velocities = {0.3, -0.2, 0.1, 0.4, -0.3, 0.2};
-  state.accelerations = {0.1, -0.05, 0.02, 0.03, -0.04, 0.01};
+  state.velocities.assign(joint_names_.size(), 0.0);
   const Eigen::VectorXd acceleration =
-    Eigen::Map<const Eigen::VectorXd>(state.accelerations.data(), state.accelerations.size());
+    Eigen::VectorXd::Zero(static_cast<Eigen::Index>(joint_names_.size()));
   admittance_controller::JointTorqueTerms terms;
   ASSERT_TRUE(rule.compute_joint_torque_terms(state, acceleration, terms));
 
@@ -495,24 +498,31 @@ TEST_F(AdmittanceControllerTest, synthetic_wrench_is_recovered_in_both_effort_mo
     measured_effort[index] = terms.total[static_cast<Eigen::Index>(index)] -
       external_tau[static_cast<Eigen::Index>(index)];
   }
+  // The first sample initializes measured momentum with zero residual. Subsequent
+  // samples converge to the constant external torque with a 20 s^-1 observer gain.
   ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
-    state, measured_effort, ik_tip_frame_, 1e-8, true, 0.001, estimate));
+    state, measured_effort, ik_tip_frame_, 1e-8, 0.001, estimate));
+  EXPECT_TRUE(message_to_vector(estimate).isZero(1e-12));
+  for (size_t sample = 0; sample < 1000; ++sample)
+  {
+    ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
+      state, measured_effort, ik_tip_frame_, 1e-8, 0.001, estimate));
+  }
   EXPECT_TRUE(message_to_vector(estimate).isApprox(wrench_link, 1e-5));
 
   rule.parameters_.joint_effort_wrench_estimator.effort_mode = "external";
   std::vector<double> external_effort(external_tau.data(), external_tau.data() + external_tau.size());
   ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
-    state, external_effort, ik_tip_frame_, 1e-8, false, 0.001, estimate));
+    state, external_effort, ik_tip_frame_, 1e-8, 0.001, estimate));
   EXPECT_TRUE(message_to_vector(estimate).isApprox(wrench_link, 1e-5));
 }
 
-TEST_F(AdmittanceControllerTest, acceleration_fallback_and_singular_solve_remain_finite)
+TEST_F(AdmittanceControllerTest, momentum_observer_resets_after_invalid_period)
 {
   ASSERT_EQ(SetUpController(), controller_interface::return_type::OK);
   ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
   auto & rule = controller_->rule();
   rule.parameters_.joint_effort_wrench_estimator.effort_mode = "measured";
-  rule.parameters_.joint_effort_wrench_estimator.acceleration_filter_coefficient = 1.0;
   trajectory_msgs::msg::JointTrajectoryPoint state;
   state.positions.assign(joint_names_.size(), 0.0);
   state.velocities.assign(joint_names_.size(), 0.0);
@@ -522,14 +532,12 @@ TEST_F(AdmittanceControllerTest, acceleration_fallback_and_singular_solve_remain
   std::vector<double> measured(terms.total.data(), terms.total.data() + terms.total.size());
   geometry_msgs::msg::Wrench estimate;
   ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
-    state, measured, ik_tip_frame_, 0.05, false, 0.01, estimate));
-
-  state.velocities.assign(joint_names_.size(), 0.01);
-  const Eigen::VectorXd differentiated = Eigen::VectorXd::Ones(zero.size());
-  ASSERT_TRUE(rule.compute_joint_torque_terms(state, differentiated, terms));
-  measured.assign(terms.total.data(), terms.total.data() + terms.total.size());
+    state, measured, ik_tip_frame_, 0.05, 0.01, estimate));
+  EXPECT_FALSE(rule.estimate_wrench_from_joint_efforts(
+    state, measured, ik_tip_frame_, 0.05, 0.0, estimate));
+  // The next valid sample reinitializes from current momentum and remains finite.
   ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
-    state, measured, ik_tip_frame_, 0.05, false, 0.01, estimate));
+    state, measured, ik_tip_frame_, 0.05, 0.01, estimate));
   EXPECT_TRUE(std::isfinite(estimate.force.x));
   EXPECT_TRUE(std::isfinite(estimate.force.y));
   EXPECT_TRUE(std::isfinite(estimate.force.z));

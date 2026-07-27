@@ -481,7 +481,7 @@ controller_interface::return_type AdmittanceController::update_and_write_command
     if (!admittance_->estimate_wrench_from_joint_efforts(
           joint_state_, joint_efforts_, admittance_->parameters_.ft_sensor.frame.id,
           admittance_->parameters_.joint_effort_wrench_estimator.damping,
-          has_acceleration_state_interface_, period.seconds(), ft_values_))
+          period.seconds(), ft_values_))
     {
       RCLCPP_WARN_THROTTLE(
         get_node()->get_logger(), *get_node()->get_clock(), 1000,

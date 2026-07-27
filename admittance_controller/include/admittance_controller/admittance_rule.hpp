@@ -161,21 +161,20 @@ public:
     trajectory_msgs::msg::JointTrajectoryPoint & desired_joint_states);
 
   /**
-   * Estimate the TCP wrench from joint efforts using a rigid-body torque residual.
+   * Estimate the TCP wrench from joint efforts using an impulse-momentum observer.
    *
    * \param[in] current_joint_state current joint state of the robot
    * \param[in] joint_efforts measured joint efforts
    * \param[in] link_name frame where the wrench is estimated
    * \param[in] damping damping factor for the least-squares solve
-   * \param[in] acceleration_measured whether accelerations came from a hardware interface
-   * \param[in] period controller sample period used by acceleration fallback
+   * \param[in] period controller sample period used to integrate generalized impulse
    * \param[out] estimated_wrench estimated wrench message
    * \return true if the Jacobian and solve are valid
    */
   bool estimate_wrench_from_joint_efforts(
     const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
     const std::vector<double> & joint_efforts, const std::string & link_name, double damping,
-    bool acceleration_measured, double period, geometry_msgs::msg::Wrench & estimated_wrench);
+    double period, geometry_msgs::msg::Wrench & estimated_wrench);
 
   /// Compute controller-joint-order Pinocchio torque terms for diagnostics and tests.
   bool compute_joint_torque_terms(
@@ -247,6 +246,10 @@ protected:
   bool joint_to_cartesian_delta(
     const Eigen::VectorXd & positions, const Eigen::VectorXd & joints,
     const std::string & frame_name, Eigen::Matrix<double, 6, 1> & cartesian);
+  bool compute_joint_momentum_terms(
+    const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+    Eigen::VectorXd & momentum, Eigen::VectorXd & known_impulse_rate);
+  void invalidate_momentum_observer();
 
   pinocchio::Model pinocchio_model_;
   std::unique_ptr<pinocchio::Data> pinocchio_data_;
@@ -259,9 +262,10 @@ protected:
   Eigen::VectorXd pinocchio_a_;
   std::vector<double> cached_kinematics_positions_;
   bool kinematics_cache_valid_ = false;
-  Eigen::VectorXd previous_velocity_;
-  Eigen::VectorXd filtered_acceleration_;
-  bool have_previous_velocity_ = false;
+  Eigen::VectorXd observer_gains_;
+  Eigen::VectorXd observer_impulse_;
+  Eigen::VectorXd observer_residual_;
+  bool momentum_observer_initialized_ = false;
   double move_and_stay_quiet_time_ = 0.0;
   bool move_and_stay_latched_ = false;
   Eigen::VectorXd latched_nullspace_offset_;

@@ -59,6 +59,16 @@ controller_interface::return_type AdmittanceRule::configure(
       "kinematics.plugin_name and kinematics.plugin_package are deprecated and ignored; "
       "admittance_controller now uses Pinocchio directly.");
   }
+  const auto & parameter_overrides =
+    node->get_node_parameters_interface()->get_parameter_overrides();
+  if (parameter_overrides.count(
+        "joint_effort_wrench_estimator.acceleration_filter_coefficient") != 0)
+  {
+    RCLCPP_WARN_ONCE(
+      node->get_logger(),
+      "joint_effort_wrench_estimator.acceleration_filter_coefficient is deprecated and ignored; "
+      "measured-effort estimation now uses an impulse-momentum observer.");
+  }
 
   std::string robot_description;
   if (!node->get_parameter("robot_description", robot_description) || robot_description.empty() ||
@@ -154,9 +164,7 @@ bool AdmittanceRule::initialize_pinocchio_model(const std::string & robot_descri
     pinocchio_q_ = pinocchio::neutral(pinocchio_model_);
     pinocchio_v_ = Eigen::VectorXd::Zero(pinocchio_model_.nv);
     pinocchio_a_ = Eigen::VectorXd::Zero(pinocchio_model_.nv);
-    previous_velocity_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints_));
-    filtered_acceleration_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints_));
-    have_previous_velocity_ = false;
+    invalidate_momentum_observer();
   }
   catch (const std::exception & exception)
   {
@@ -369,14 +377,12 @@ controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
   // reset forces
   wrench_world_.setZero();
   end_effector_weight_.setZero();
-  have_previous_velocity_ = false;
+  observer_impulse_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
+  observer_residual_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
+  momentum_observer_initialized_ = false;
   move_and_stay_quiet_time_ = 0.0;
   move_and_stay_latched_ = false;
   latched_nullspace_offset_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
-  if (filtered_acceleration_.size() > 0)
-  {
-    filtered_acceleration_.setZero();
-  }
 
   // load/initialize Eigen types from parameters
   apply_parameters_update();
@@ -396,6 +402,28 @@ void AdmittanceRule::apply_parameters_update()
   vec_to_eigen(parameters_.admittance.mass, admittance_state_.mass);
   vec_to_eigen(parameters_.admittance.stiffness, admittance_state_.stiffness);
   vec_to_eigen(parameters_.admittance.selected_axes, admittance_state_.selected_axes);
+
+  const auto & configured_observer_gains =
+    parameters_.joint_effort_wrench_estimator.observer_gains;
+  if (configured_observer_gains.size() != 1 &&
+      configured_observer_gains.size() != num_joints_)
+  {
+    throw std::runtime_error(
+      "joint_effort_wrench_estimator.observer_gains must contain one value or one value per "
+      "controller joint");
+  }
+  observer_gains_.resize(static_cast<Eigen::Index>(num_joints_));
+  if (configured_observer_gains.size() == 1)
+  {
+    observer_gains_.setConstant(configured_observer_gains.front());
+  }
+  else
+  {
+    for (size_t index = 0; index < num_joints_; ++index)
+    {
+      observer_gains_[static_cast<Eigen::Index>(index)] = configured_observer_gains[index];
+    }
+  }
 
   const auto & explicit_damping = parameters_.admittance.damping;
   if (!explicit_damping.empty() && explicit_damping.size() != NUM_CARTESIAN_DOF)
@@ -554,106 +582,157 @@ bool AdmittanceRule::compute_joint_model_torque(
   return model_torque.allFinite();
 }
 
+void AdmittanceRule::invalidate_momentum_observer()
+{
+  momentum_observer_initialized_ = false;
+  if (observer_impulse_.size() > 0)
+  {
+    observer_impulse_.setZero();
+  }
+  if (observer_residual_.size() > 0)
+  {
+    observer_residual_.setZero();
+  }
+}
+
+bool AdmittanceRule::compute_joint_momentum_terms(
+  const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
+  Eigen::VectorXd & momentum, Eigen::VectorXd & known_impulse_rate)
+{
+  if (!pinocchio_data_ || current_joint_state.positions.size() != num_joints_ ||
+      current_joint_state.velocities.size() != num_joints_ ||
+      !update_pinocchio_kinematics(current_joint_state.positions))
+  {
+    return false;
+  }
+
+  pinocchio_v_.setZero();
+  for (size_t index = 0; index < num_joints_; ++index)
+  {
+    if (!std::isfinite(current_joint_state.velocities[index]))
+    {
+      return false;
+    }
+    pinocchio_v_[controller_velocity_indices_[index]] = current_joint_state.velocities[index];
+  }
+
+  pinocchio::crba(pinocchio_model_, *pinocchio_data_, pinocchio_q_);
+  pinocchio_data_->M.triangularView<Eigen::StrictlyLower>() =
+    pinocchio_data_->M.transpose().triangularView<Eigen::StrictlyLower>();
+  const Eigen::MatrixXd model_coriolis = pinocchio::computeCoriolisMatrix(
+    pinocchio_model_, *pinocchio_data_, pinocchio_q_, pinocchio_v_);
+  const Eigen::VectorXd model_gravity = pinocchio::computeGeneralizedGravity(
+    pinocchio_model_, *pinocchio_data_, pinocchio_q_);
+
+  const auto & damping_override = parameters_.joint_effort_wrench_estimator.joint_viscous_damping;
+  if (!damping_override.empty() && damping_override.size() != num_joints_)
+  {
+    return false;
+  }
+
+  const Eigen::Index joint_count = static_cast<Eigen::Index>(num_joints_);
+  momentum = Eigen::VectorXd::Zero(joint_count);
+  known_impulse_rate = Eigen::VectorXd::Zero(joint_count);
+  for (size_t row = 0; row < num_joints_; ++row)
+  {
+    const Eigen::Index controller_row = static_cast<Eigen::Index>(row);
+    const Eigen::Index model_row = controller_velocity_indices_[row];
+    for (size_t column = 0; column < num_joints_; ++column)
+    {
+      const Eigen::Index model_column = controller_velocity_indices_[column];
+      const double velocity = pinocchio_v_[model_column];
+      momentum[controller_row] += pinocchio_data_->M(model_row, model_column) * velocity;
+      known_impulse_rate[controller_row] += model_coriolis(model_column, model_row) * velocity;
+    }
+    const double viscous_damping = damping_override.empty()
+      ? pinocchio_model_.damping[model_row]
+      : damping_override[row];
+    known_impulse_rate[controller_row] -=
+      model_gravity[model_row] + viscous_damping * pinocchio_v_[model_row];
+  }
+  return momentum.allFinite() && known_impulse_rate.allFinite();
+}
+
 bool AdmittanceRule::estimate_wrench_from_joint_efforts(
   const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
   const std::vector<double> & joint_efforts, const std::string & link_name, double damping,
-  bool acceleration_measured, double period, geometry_msgs::msg::Wrench & estimated_wrench)
+  double period, geometry_msgs::msg::Wrench & estimated_wrench)
 {
   if (!pinocchio_data_ || current_joint_state.positions.size() != num_joints_ ||
       current_joint_state.velocities.size() != num_joints_ || joint_efforts.size() != num_joints_)
   {
+    invalidate_momentum_observer();
     return false;
   }
-
   if (!update_pinocchio_kinematics(current_joint_state.positions))
   {
+    invalidate_momentum_observer();
     return false;
   }
 
   Eigen::VectorXd measured_tau(static_cast<Eigen::Index>(num_joints_));
-  Eigen::VectorXd controller_acceleration(static_cast<Eigen::Index>(num_joints_));
   for (size_t index = 0; index < num_joints_; ++index)
   {
     if (!std::isfinite(current_joint_state.velocities[index]) ||
         !std::isfinite(joint_efforts[index]))
     {
+      invalidate_momentum_observer();
       return false;
     }
-    const Eigen::Index controller_index = static_cast<Eigen::Index>(index);
-    const Eigen::Index model_index = controller_velocity_indices_[index];
-    measured_tau[controller_index] = joint_efforts[index];
-    pinocchio_v_[model_index] = current_joint_state.velocities[index];
+    measured_tau[static_cast<Eigen::Index>(index)] = joint_efforts[index];
   }
 
+  Eigen::VectorXd external_tau;
   if (parameters_.joint_effort_wrench_estimator.effort_mode == "external")
   {
-    controller_acceleration.setZero();
-  }
-  else if (acceleration_measured)
-  {
-    if (current_joint_state.accelerations.size() != num_joints_)
-    {
-      return false;
-    }
-    for (size_t index = 0; index < num_joints_; ++index)
-    {
-      if (!std::isfinite(current_joint_state.accelerations[index]))
-      {
-        return false;
-      }
-      controller_acceleration[static_cast<Eigen::Index>(index)] =
-        current_joint_state.accelerations[index];
-    }
+    invalidate_momentum_observer();
+    external_tau = measured_tau;
   }
   else
   {
-    if (!std::isfinite(period) || period <= 0.0)
+    if (!std::isfinite(period) || period <= 0.0 ||
+        observer_gains_.size() != static_cast<Eigen::Index>(num_joints_))
     {
+      invalidate_momentum_observer();
       return false;
     }
-    Eigen::VectorXd current_velocity(static_cast<Eigen::Index>(num_joints_));
-    for (size_t index = 0; index < num_joints_; ++index)
+
+    Eigen::VectorXd momentum;
+    Eigen::VectorXd known_impulse_rate;
+    if (!compute_joint_momentum_terms(current_joint_state, momentum, known_impulse_rate))
     {
-      current_velocity[static_cast<Eigen::Index>(index)] = current_joint_state.velocities[index];
+      invalidate_momentum_observer();
+      return false;
     }
-    if (have_previous_velocity_)
+
+    const double measured_effort_sign =
+      parameters_.joint_effort_wrench_estimator.measured_effort_sign;
+    const Eigen::VectorXd signed_measured_tau = measured_effort_sign * measured_tau;
+    if (!momentum_observer_initialized_)
     {
-      const double coefficient = std::clamp(
-        parameters_.joint_effort_wrench_estimator.acceleration_filter_coefficient, 0.0, 1.0);
-      const Eigen::VectorXd differentiated = (current_velocity - previous_velocity_) / period;
-      filtered_acceleration_ = coefficient * differentiated +
-        (1.0 - coefficient) * filtered_acceleration_;
+      observer_impulse_ = momentum;
+      observer_residual_.setZero();
+      momentum_observer_initialized_ = true;
     }
     else
     {
-      filtered_acceleration_.setZero();
-      have_previous_velocity_ = true;
+      observer_impulse_ +=
+        period * (signed_measured_tau + known_impulse_rate + observer_residual_);
+      observer_residual_ =
+        observer_gains_.cwiseProduct(momentum - observer_impulse_);
     }
-    previous_velocity_ = current_velocity;
-    controller_acceleration = filtered_acceleration_;
-  }
-
-  Eigen::VectorXd external_tau = measured_tau;
-  if (parameters_.joint_effort_wrench_estimator.effort_mode == "measured")
-  {
-    Eigen::VectorXd model_torque;
-    if (!compute_joint_model_torque(current_joint_state, controller_acceleration, model_torque))
+    if (!observer_impulse_.allFinite() || !observer_residual_.allFinite())
     {
+      invalidate_momentum_observer();
       return false;
     }
-    const double measured_effort_sign =
-      parameters_.joint_effort_wrench_estimator.measured_effort_sign;
-    for (size_t index = 0; index < num_joints_; ++index)
-    {
-      const Eigen::Index controller_index = static_cast<Eigen::Index>(index);
-      external_tau[controller_index] =
-        model_torque[controller_index] - measured_effort_sign * measured_tau[controller_index];
-    }
+    external_tau = observer_residual_;
   }
 
   Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian(6, static_cast<Eigen::Index>(num_joints_));
   if (!get_frame_jacobian(link_name, jacobian))
   {
+    invalidate_momentum_observer();
     return false;
   }
 
@@ -668,6 +747,7 @@ bool AdmittanceRule::estimate_wrench_from_joint_efforts(
   Eigen::Isometry3d transform_base_link;
   if (!wrench_base.allFinite() || !get_frame_transform(link_name, transform_base_link))
   {
+    invalidate_momentum_observer();
     return false;
   }
 

@@ -107,9 +107,17 @@ admittance_controller:
     acceleration_filter_coefficient: {
       type: double,
       default_value: 0.1,
-      description: "Low-pass coefficient for velocity-differentiated acceleration when no acceleration state interface is available.",
+      description: "Deprecated compatibility parameter; ignored by the impulse-momentum observer.",
       validation: {
         bounds<>: [0.0, 1.0]
+      }
+    }
+    observer_gains: {
+      type: double_array,
+      default_value: [20.0],
+      description: "Impulse-momentum observer gains in s^-1. Supply one value for all joints or one value per controller joint.",
+      validation: {
+        element_bounds<>: [0.0001, 1000000.0]
       }
     }
     joint_viscous_damping: {
