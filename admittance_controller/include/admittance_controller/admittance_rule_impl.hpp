@@ -279,6 +279,23 @@ bool AdmittanceRule::cartesian_to_joint_delta(
   }
   const double alpha = std::max(0.0, parameters_.kinematics.alpha);
   Eigen::VectorXd inverse_weights = Eigen::VectorXd::Ones(jacobian.cols());
+  const auto & joint_motion_weights = parameters_.admittance.joint_motion_weights;
+  if (!joint_motion_weights.empty())
+  {
+    if (joint_motion_weights.size() != static_cast<size_t>(jacobian.cols()))
+    {
+      return false;
+    }
+    for (Eigen::Index i = 0; i < jacobian.cols(); ++i)
+    {
+      const double weight = joint_motion_weights[static_cast<size_t>(i)];
+      if (!std::isfinite(weight) || weight <= 0.0)
+      {
+        return false;
+      }
+      inverse_weights[i] = 1.0 / weight;
+    }
+  }
   const double soft_zone = parameters_.admittance.joint_limit_soft_zone;
   const double margin = parameters_.admittance.joint_limit_margin;
   const double max_weight = parameters_.admittance.joint_limit_max_weight;
@@ -296,7 +313,7 @@ bool AdmittanceRule::cartesian_to_joint_delta(
       const double normalized = std::clamp(distance / soft_zone, 0.0, 1.0);
       const double proximity = 1.0 - normalized;
       const double weight = 1.0 + (max_weight - 1.0) * proximity * proximity;
-      inverse_weights[i] = 1.0 / weight;
+      inverse_weights[i] /= weight;
     }
   }
   const Eigen::MatrixXd weighted_jacobian_transpose =

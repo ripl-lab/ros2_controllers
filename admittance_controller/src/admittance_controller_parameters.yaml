@@ -207,6 +207,14 @@ admittance_controller:
         gt_eq: [ 0.0 ]
       }
     }
+    joint_motion_weights: {
+      type: double_array,
+      default_value: [],
+      description: "Optional per-joint inverse-kinematics motion penalties in controller joint order. Values greater than one discourage motion; one is neutral. The array must be empty or contain one positive value per joint.",
+      validation: {
+        element_bounds<>: [0.0001, 1000000.0]
+      }
+    }
     nullspace_stiffness: {
       type: double,
       default_value: 0.0,
