@@ -21,6 +21,7 @@
 #include <Eigen/Geometry>
 #include <pinocchio/multibody/data.hpp>
 #include <pinocchio/multibody/model.hpp>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -176,6 +177,9 @@ public:
     const std::vector<double> & joint_efforts, const std::string & link_name, double damping,
     double period, geometry_msgs::msg::Wrench & estimated_wrench);
 
+  void request_joint_torque_bias_capture() { joint_torque_bias_capture_requested_.store(true); }
+  const Eigen::VectorXd & joint_torque_bias() const { return joint_torque_bias_; }
+
   /// Compute controller-joint-order Pinocchio torque terms for diagnostics and tests.
   bool compute_joint_torque_terms(
     const trajectory_msgs::msg::JointTrajectoryPoint & current_joint_state,
@@ -265,6 +269,8 @@ protected:
   Eigen::VectorXd observer_gains_;
   Eigen::VectorXd observer_impulse_;
   Eigen::VectorXd observer_residual_;
+  Eigen::VectorXd joint_torque_bias_;
+  std::atomic_bool joint_torque_bias_capture_requested_{false};
   bool momentum_observer_initialized_ = false;
   double move_and_stay_quiet_time_ = 0.0;
   bool move_and_stay_latched_ = false;

@@ -334,6 +334,26 @@ controller_interface::CallbackReturn AdmittanceController::on_configure(
   state_publisher_ =
     std::make_unique<realtime_tools::RealtimePublisher<ControllerStateMsg>>(s_publisher_);
 
+  if (admittance_->parameters_.estimate_external_wrench_from_joint_efforts)
+  {
+    capture_joint_torque_bias_service_ = get_node()->create_service<std_srvs::srv::Trigger>(
+      "~/capture_joint_torque_bias",
+      [this](
+        const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+        std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+      {
+        if (admittance_->parameters_.joint_effort_wrench_estimator.effort_mode != "measured")
+        {
+          response->success = false;
+          response->message = "Joint torque bias capture requires effort_mode=measured.";
+          return;
+        }
+        admittance_->request_joint_torque_bias_capture();
+        response->success = true;
+        response->message = "Joint torque bias capture queued for the next control update.";
+      });
+  }
+
   // Initialize state message
   state_publisher_->lock();
   state_publisher_->msg_ = admittance_->get_controller_state();
@@ -543,6 +563,7 @@ controller_interface::CallbackReturn AdmittanceController::on_deactivate(
 controller_interface::CallbackReturn AdmittanceController::on_cleanup(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
+  capture_joint_torque_bias_service_.reset();
   return controller_interface::CallbackReturn::SUCCESS;
 }
 

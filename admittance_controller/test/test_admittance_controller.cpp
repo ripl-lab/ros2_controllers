@@ -517,6 +517,44 @@ TEST_F(AdmittanceControllerTest, synthetic_wrench_is_recovered_in_both_effort_mo
   EXPECT_TRUE(message_to_vector(estimate).isApprox(wrench_link, 1e-5));
 }
 
+TEST_F(AdmittanceControllerTest, captured_joint_torque_bias_aligns_measurement_with_model)
+{
+  ASSERT_EQ(SetUpController(), controller_interface::return_type::OK);
+  ASSERT_EQ(controller_->on_configure(rclcpp_lifecycle::State()), NODE_SUCCESS);
+  auto & rule = controller_->rule();
+  rule.parameters_.joint_effort_wrench_estimator.effort_mode = "measured";
+  rule.parameters_.joint_effort_wrench_estimator.measured_effort_sign = 1.0;
+
+  trajectory_msgs::msg::JointTrajectoryPoint state;
+  state.positions = {0.2, -0.4, 0.3, -0.2, 0.5, -0.1};
+  state.velocities.assign(joint_names_.size(), 0.0);
+  admittance_controller::JointTorqueTerms terms;
+  ASSERT_TRUE(rule.compute_joint_torque_terms(
+    state, Eigen::VectorXd::Zero(static_cast<Eigen::Index>(joint_names_.size())), terms));
+
+  const Eigen::VectorXd sensor_bias =
+    (Eigen::VectorXd(6) << 0.4, -0.3, 0.2, -0.1, 0.05, -0.02).finished();
+  const Eigen::VectorXd biased_measurement = terms.total + sensor_bias;
+  std::vector<double> measured(
+    biased_measurement.data(), biased_measurement.data() + biased_measurement.size());
+  geometry_msgs::msg::Wrench estimate;
+
+  rule.request_joint_torque_bias_capture();
+  ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
+    state, measured, ik_tip_frame_, 1e-8, 0.001, estimate));
+  EXPECT_TRUE(rule.joint_torque_bias().isApprox(-sensor_bias, 1e-12));
+
+  for (size_t sample = 0; sample < 1000; ++sample)
+  {
+    ASSERT_TRUE(rule.estimate_wrench_from_joint_efforts(
+      state, measured, ik_tip_frame_, 1e-8, 0.001, estimate));
+  }
+  Eigen::Matrix<double, 6, 1> estimated_vector;
+  estimated_vector << estimate.force.x, estimate.force.y, estimate.force.z, estimate.torque.x,
+    estimate.torque.y, estimate.torque.z;
+  EXPECT_TRUE(estimated_vector.isZero(1e-8));
+}
+
 TEST_F(AdmittanceControllerTest, momentum_observer_resets_after_invalid_period)
 {
   ASSERT_EQ(SetUpController(), controller_interface::return_type::OK);

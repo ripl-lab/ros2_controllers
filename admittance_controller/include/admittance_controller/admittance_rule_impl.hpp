@@ -396,6 +396,8 @@ controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
   end_effector_weight_.setZero();
   observer_impulse_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
   observer_residual_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
+  joint_torque_bias_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
+  joint_torque_bias_capture_requested_.store(false);
   momentum_observer_initialized_ = false;
   move_and_stay_quiet_time_ = 0.0;
   move_and_stay_latched_ = false;
@@ -724,7 +726,21 @@ bool AdmittanceRule::estimate_wrench_from_joint_efforts(
 
     const double measured_effort_sign =
       parameters_.joint_effort_wrench_estimator.measured_effort_sign;
-    const Eigen::VectorXd signed_measured_tau = measured_effort_sign * measured_tau;
+    Eigen::VectorXd signed_measured_tau = measured_effort_sign * measured_tau;
+    if (joint_torque_bias_capture_requested_.exchange(false))
+    {
+      const Eigen::VectorXd zero_acceleration =
+        Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints_));
+      Eigen::VectorXd model_torque;
+      if (!compute_joint_model_torque(current_joint_state, zero_acceleration, model_torque))
+      {
+        invalidate_momentum_observer();
+        return false;
+      }
+      joint_torque_bias_ = model_torque - signed_measured_tau;
+      invalidate_momentum_observer();
+    }
+    signed_measured_tau += joint_torque_bias_;
     if (!momentum_observer_initialized_)
     {
       observer_impulse_ = momentum;
