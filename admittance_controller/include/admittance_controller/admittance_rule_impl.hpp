@@ -323,6 +323,55 @@ bool AdmittanceRule::cartesian_to_joint_delta(
   const Eigen::Matrix<double, Eigen::Dynamic, 6> pseudoinverse =
     weighted_jacobian_transpose * regularized.ldlt().solve(
       Eigen::Matrix<double, 6, 6>::Identity());
+  if (parameters_.admittance.constrain_eef_orientation)
+  {
+    // Strict task priority: orientation is solved first. Translation is then
+    // solved only inside the rotational task's null space, so an XYZ command
+    // cannot be achieved by tilting the tool.
+    const Eigen::Matrix<double, 3, Eigen::Dynamic> angular_jacobian =
+      jacobian.bottomRows<3>();
+    const Eigen::Matrix<double, 3, Eigen::Dynamic> linear_jacobian =
+      jacobian.topRows<3>();
+    const Eigen::MatrixXd weighted_angular_transpose =
+      inverse_weights.asDiagonal() * angular_jacobian.transpose();
+    const Eigen::Matrix3d angular_regularized =
+      angular_jacobian * weighted_angular_transpose +
+      alpha * alpha * Eigen::Matrix3d::Identity();
+    const Eigen::MatrixXd angular_pseudoinverse =
+      weighted_angular_transpose *
+      angular_regularized.ldlt().solve(Eigen::Matrix3d::Identity());
+    const Eigen::MatrixXd orientation_nullspace =
+      Eigen::MatrixXd::Identity(jacobian.cols(), jacobian.cols()) -
+      angular_pseudoinverse * angular_jacobian;
+
+    joints = angular_pseudoinverse * cartesian.tail<3>();
+    const Eigen::MatrixXd nullspace_weight =
+      orientation_nullspace * inverse_weights.asDiagonal() * orientation_nullspace.transpose();
+    const Eigen::MatrixXd translation_transpose =
+      nullspace_weight * linear_jacobian.transpose();
+    const Eigen::Matrix3d translation_regularized =
+      linear_jacobian * translation_transpose +
+      alpha * alpha * Eigen::Matrix3d::Identity();
+    const Eigen::MatrixXd translation_pseudoinverse =
+      translation_transpose *
+      translation_regularized.ldlt().solve(Eigen::Matrix3d::Identity());
+    joints += translation_pseudoinverse *
+      (cartesian.head<3>() - linear_jacobian * joints);
+
+    if (nullspace_acceleration != nullptr)
+    {
+      if (nullspace_acceleration->size() != jacobian.cols())
+      {
+        return false;
+      }
+      const Eigen::MatrixXd task_nullspace =
+        orientation_nullspace -
+        translation_pseudoinverse * linear_jacobian * orientation_nullspace;
+      joints += task_nullspace * (*nullspace_acceleration);
+    }
+    return joints.allFinite();
+  }
+
   joints = pseudoinverse * cartesian;
   if (nullspace_acceleration != nullptr)
   {
@@ -400,6 +449,7 @@ controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
   joint_torque_bias_capture_requested_.store(false);
   momentum_observer_initialized_ = false;
   move_and_stay_quiet_time_ = 0.0;
+  move_and_stay_active_time_ = 0.0;
   move_and_stay_latched_ = false;
   latched_nullspace_offset_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
 
@@ -949,7 +999,6 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
 
   if (parameters_.admittance.move_and_stay.enabled)
   {
-    constexpr double kRestartThresholdScale = 1.25;
     bool wrench_is_quiet = true;
     for (Eigen::Index i = 0; i < 6; ++i)
     {
@@ -960,7 +1009,9 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
       // This hysteresis prevents residual-wrench noise near the release threshold
       // from repeatedly toggling between the moving and stopped states.
       const double motion_threshold =
-        move_and_stay_latched_ ? kRestartThresholdScale * release_threshold : release_threshold;
+        move_and_stay_latched_
+          ? parameters_.admittance.move_and_stay.restart_threshold_scale * release_threshold
+          : release_threshold;
       const double magnitude = std::abs(F_control[i]);
       if (magnitude <= motion_threshold)
       {
@@ -974,41 +1025,116 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
       }
     }
 
-    if (wrench_is_quiet)
+    if (parameters_.admittance.constrain_eef_orientation)
     {
-      move_and_stay_quiet_time_ += dt;
-      if (!move_and_stay_latched_ &&
-          move_and_stay_quiet_time_ >= parameters_.admittance.move_and_stay.settle_time)
-      {
-        // Contact has been released. Preserve the current posture; the hold
-        // block below clears virtual momentum on this and every later update.
-        latched_nullspace_offset_ = admittance_state.joint_pos;
-        move_and_stay_latched_ = true;
-      }
+      // Latch translation only. A full joint-space latch would also freeze the
+      // orientation correction, which is why the constrained path must keep
+      // running through IK even after contact is released.
       if (move_and_stay_latched_)
       {
-        // state_synchronization refreshes measured velocity before every call to
-        // this function. A one-shot reset therefore allows velocity and
-        // nullspace acceleration to re-enter on the next update and causes a
-        // slow post-release drift. While released, make this a true hold state:
-        // continuously preserve the latched command and bypass integration.
-        admittance_state.joint_pos = latched_nullspace_offset_;
-        admittance_state.joint_vel.setZero();
-        admittance_state.joint_acc.setZero();
-        admittance_state.admittance_velocity.setZero();
-        admittance_state.admittance_acceleration.setZero();
-        return success;
+        move_and_stay_active_time_ = wrench_is_quiet ? 0.0 : move_and_stay_active_time_ + dt;
+        if (move_and_stay_active_time_ >= parameters_.admittance.move_and_stay.restart_time)
+        {
+          move_and_stay_latched_ = false;
+          move_and_stay_active_time_ = 0.0;
+          move_and_stay_quiet_time_ = 0.0;
+        }
+        else
+        {
+          // Suppress isolated force spikes until restart hysteresis confirms
+          // intentional contact. Angular correction remains active below.
+          F_control.head<3>().setZero();
+        }
+      }
+
+      if (!move_and_stay_latched_)
+      {
+        if (wrench_is_quiet)
+        {
+          move_and_stay_quiet_time_ += dt;
+          if (move_and_stay_quiet_time_ >= parameters_.admittance.move_and_stay.settle_time)
+          {
+            move_and_stay_latched_ = true;
+            move_and_stay_active_time_ = 0.0;
+            F_control.head<3>().setZero();
+          }
+        }
+        else
+        {
+          move_and_stay_quiet_time_ = 0.0;
+          move_and_stay_active_time_ = 0.0;
+        }
       }
     }
     else
     {
-      move_and_stay_quiet_time_ = 0.0;
-      move_and_stay_latched_ = false;
+      if (move_and_stay_latched_)
+      {
+        if (wrench_is_quiet)
+        {
+          move_and_stay_active_time_ = 0.0;
+        }
+        else
+        {
+          move_and_stay_active_time_ += dt;
+        }
+
+        if (move_and_stay_active_time_ < parameters_.admittance.move_and_stay.restart_time)
+        {
+          // Remain in the latched hold through isolated estimator spikes. An
+          // intentional operator input must remain above the hysteretic restart
+          // threshold continuously before integration resumes.
+          admittance_state.joint_pos = latched_nullspace_offset_;
+          admittance_state.joint_vel.setZero();
+          admittance_state.joint_acc.setZero();
+          admittance_state.admittance_velocity.setZero();
+          admittance_state.admittance_acceleration.setZero();
+          return success;
+        }
+
+        move_and_stay_latched_ = false;
+        move_and_stay_active_time_ = 0.0;
+        move_and_stay_quiet_time_ = 0.0;
+      }
+
+      if (wrench_is_quiet)
+      {
+        move_and_stay_quiet_time_ += dt;
+        if (!move_and_stay_latched_ &&
+            move_and_stay_quiet_time_ >= parameters_.admittance.move_and_stay.settle_time)
+        {
+          // Contact has been released. Preserve the current posture; the hold
+          // block below clears virtual momentum on this and every later update.
+          latched_nullspace_offset_ = admittance_state.joint_pos;
+          move_and_stay_latched_ = true;
+        }
+        if (move_and_stay_latched_)
+        {
+          // state_synchronization refreshes measured velocity before every call to
+          // this function. A one-shot reset therefore allows velocity and
+          // nullspace acceleration to re-enter on the next update and causes a
+          // slow post-release drift. While released, make this a true hold state:
+          // continuously preserve the latched command and bypass integration.
+          admittance_state.joint_pos = latched_nullspace_offset_;
+          admittance_state.joint_vel.setZero();
+          admittance_state.joint_acc.setZero();
+          admittance_state.admittance_velocity.setZero();
+          admittance_state.admittance_acceleration.setZero();
+          return success;
+        }
+      }
+      else
+      {
+        move_and_stay_quiet_time_ = 0.0;
+        move_and_stay_active_time_ = 0.0;
+        move_and_stay_latched_ = false;
+      }
     }
   }
   else
   {
     move_and_stay_quiet_time_ = 0.0;
+    move_and_stay_active_time_ = 0.0;
     move_and_stay_latched_ = false;
     latched_nullspace_offset_.setZero();
   }
@@ -1018,6 +1144,23 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   // Compute admittance control law in the base frame: F = M*x_ddot + D*x_dot + K*x
   Eigen::Matrix<double, 6, 1> X_ddot =
     admittance_state.mass_inv.cwiseProduct(F_base - D * X_dot - K * X);
+  if (parameters_.admittance.constrain_eef_orientation && move_and_stay_latched_)
+  {
+    X_ddot.head<3>().setZero();
+  }
+  if (parameters_.admittance.constrain_eef_orientation)
+  {
+    // The activation/reference orientation is a kinematic task, not a
+    // rotational admittance spring. Ignore applied torque and continuously
+    // command the angular acceleration required to remove orientation error.
+    // Critical damping at 80 s^-2 gives a responsive lock without adding more
+    // launch-time tuning knobs; the normal Cartesian/joint limits below remain
+    // the final safety bounds.
+    constexpr double orientation_error_gain = 80.0;
+    constexpr double angular_velocity_gain = 18.0;
+    X_ddot.tail<3>() =
+      -orientation_error_gain * X.tail<3>() - angular_velocity_gain * X_dot.tail<3>();
+  }
   const double max_cartesian_acceleration =
     parameters_.admittance.max_cartesian_acceleration;
   if (max_cartesian_acceleration > 0.0)
@@ -1099,6 +1242,34 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
 
   // integrate motion in joint space
   admittance_state.joint_vel += (admittance_state.joint_acc) * dt;
+  if (parameters_.admittance.constrain_eef_orientation)
+  {
+    // Acceleration-level task priority alone cannot remove angular momentum
+    // already present in the integrated joint velocity. Re-project every
+    // velocity command through the same hierarchical IK before integrating
+    // position: orientation remains the primary task and XYZ velocity is
+    // retained only where it does not tilt the tool.
+    Eigen::Matrix<double, 6, 1> constrained_cartesian_velocity;
+    bool constraint_success = joint_to_cartesian_delta(
+      admittance_state.current_joint_pos, admittance_state.joint_vel,
+      admittance_state.ft_sensor_frame, constrained_cartesian_velocity);
+    constexpr double orientation_velocity_gain = 8.0;
+    if (move_and_stay_latched_)
+    {
+      constrained_cartesian_velocity.head<3>().setZero();
+    }
+    constrained_cartesian_velocity.tail<3>() =
+      -orientation_velocity_gain * X.tail<3>();
+    Eigen::VectorXd constrained_joint_velocity;
+    constraint_success = constraint_success && cartesian_to_joint_delta(
+      admittance_state.current_joint_pos, constrained_cartesian_velocity,
+      admittance_state.ft_sensor_frame, constrained_joint_velocity);
+    success &= constraint_success;
+    if (constraint_success)
+    {
+      admittance_state.joint_vel = constrained_joint_velocity;
+    }
+  }
   const double max_joint_velocity = parameters_.admittance.max_joint_velocity;
   if (max_joint_velocity > 0.0)
   {

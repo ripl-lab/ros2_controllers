@@ -273,6 +273,7 @@ protected:
   std::atomic_bool joint_torque_bias_capture_requested_{false};
   bool momentum_observer_initialized_ = false;
   double move_and_stay_quiet_time_ = 0.0;
+  double move_and_stay_active_time_ = 0.0;
   bool move_and_stay_latched_ = false;
   Eigen::VectorXd latched_nullspace_offset_;
 
