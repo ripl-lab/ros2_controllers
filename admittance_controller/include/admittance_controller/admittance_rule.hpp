@@ -278,6 +278,7 @@ protected:
   double move_and_stay_quiet_time_ = 0.0;
   double move_and_stay_active_time_ = 0.0;
   bool move_and_stay_latched_ = false;
+  bool upward_motion_enabled_ = false;
   Eigen::VectorXd latched_nullspace_offset_;
 
   // filtered wrench in world frame

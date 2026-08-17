@@ -285,11 +285,17 @@ admittance_controller:
         description: "Continuous active-wrench debounce required to leave the latched hold state. This rejects isolated wrench-estimator spikes without delaying release.",
         validation: { gt_eq: [0.0] }
       }
-      restart_threshold_scale: {
+      upward_force_start_threshold: {
         type: double,
-        default_value: 2.0,
-        description: "Multiplier applied to release deadbands while latched. A larger value separates deliberate restart input from motion-induced residual wrench without changing release sensitivity.",
-        validation: { gt_eq: [1.0] }
+        default_value: 0.0,
+        description: "Base-frame +Z force required to enable upward motion, in newtons. Zero disables the asymmetric upward-force gate.",
+        validation: { gt_eq: [0.0] }
+      }
+      upward_force_stop_threshold: {
+        type: double,
+        default_value: 0.0,
+        description: "Base-frame +Z force below which upward motion is disabled again, in newtons. Must not exceed upward_force_start_threshold.",
+        validation: { gt_eq: [0.0] }
       }
     state_synchronization: {
       type: bool,

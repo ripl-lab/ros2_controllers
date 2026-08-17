@@ -452,6 +452,7 @@ controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
   move_and_stay_quiet_time_ = 0.0;
   move_and_stay_active_time_ = 0.0;
   move_and_stay_latched_ = false;
+  upward_motion_enabled_ = false;
   latched_nullspace_offset_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
 
   // load/initialize Eigen types from parameters
@@ -991,6 +992,53 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
 
   // external force expressed in the base frame
   auto F_base = admittance_state.wrench_base;
+
+  if (z_axis_locked_.load())
+  {
+    F_base[2] = 0.0;
+  }
+
+  if (parameters_.admittance.move_and_stay.enabled)
+  {
+    const double upward_start =
+      parameters_.admittance.move_and_stay.upward_force_start_threshold;
+    const double upward_stop =
+      parameters_.admittance.move_and_stay.upward_force_stop_threshold;
+    if (upward_start > 0.0)
+    {
+      // "Up" is defined by base-frame +Z, independent of the rotating probe
+      // control frame. Hysteresis rejects the steady gel reaction while still
+      // permitting a deliberate, larger upward pull.
+      if (upward_stop > upward_start)
+      {
+        return false;
+      }
+      if (upward_motion_enabled_)
+      {
+        if (F_base[2] <= upward_stop)
+        {
+          upward_motion_enabled_ = false;
+        }
+      }
+      else if (F_base[2] >= upward_start)
+      {
+        upward_motion_enabled_ = true;
+      }
+
+      if (!upward_motion_enabled_ && F_base[2] > 0.0)
+      {
+        F_base[2] = 0.0;
+      }
+    }
+    else
+    {
+      upward_motion_enabled_ = false;
+    }
+  }
+  else
+  {
+    upward_motion_enabled_ = false;
+  }
 
   // zero out any forces in the control frame
   Eigen::Matrix<double, 6, 1> F_control;
