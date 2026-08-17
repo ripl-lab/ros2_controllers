@@ -1005,15 +1005,8 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
       const double release_threshold = i < 3
         ? parameters_.admittance.move_and_stay.force_deadband[static_cast<size_t>(i)]
         : parameters_.admittance.move_and_stay.torque_deadband[static_cast<size_t>(i - 3)];
-      // Once stopped, require a meaningfully larger wrench to start moving again.
-      // This hysteresis prevents residual-wrench noise near the release threshold
-      // from repeatedly toggling between the moving and stopped states.
-      const double motion_threshold =
-        move_and_stay_latched_
-          ? parameters_.admittance.move_and_stay.restart_threshold_scale * release_threshold
-          : release_threshold;
       const double magnitude = std::abs(F_control[i]);
-      if (magnitude <= motion_threshold)
+      if (magnitude <= release_threshold)
       {
         F_control[i] = 0.0;
       }
