@@ -166,6 +166,11 @@ admittance_controller:
       default_value: false,
       description: "Keep the end-effector at its reference orientation using primary-task constrained inverse kinematics while allowing XYZ admittance motion."
     }
+    constrain_eef_z_motion: {
+      type: bool,
+      default_value: false,
+      description: "Lock base-frame Z translation in inverse kinematics while retaining X/Y motion. The lock_z_axis service can override this initial state at runtime."
+    }
     selected_axes:
       {
         type: bool_array,

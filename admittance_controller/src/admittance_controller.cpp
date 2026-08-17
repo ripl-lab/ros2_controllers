@@ -354,6 +354,19 @@ controller_interface::CallbackReturn AdmittanceController::on_configure(
       });
   }
 
+  lock_z_axis_service_ = get_node()->create_service<std_srvs::srv::SetBool>(
+    "~/lock_z_axis",
+    [this](
+      const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
+      std::shared_ptr<std_srvs::srv::SetBool::Response> response)
+    {
+      admittance_->set_z_axis_locked(request->data);
+      response->success = true;
+      response->message = request->data ?
+        "Base-frame Z admittance motion locked." :
+        "Base-frame Z admittance motion unlocked.";
+    });
+
   // Initialize state message
   state_publisher_->lock();
   state_publisher_->msg_ = admittance_->get_controller_state();
@@ -564,6 +577,7 @@ controller_interface::CallbackReturn AdmittanceController::on_cleanup(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
   capture_joint_torque_bias_service_.reset();
+  lock_z_axis_service_.reset();
   return controller_interface::CallbackReturn::SUCCESS;
 }
 

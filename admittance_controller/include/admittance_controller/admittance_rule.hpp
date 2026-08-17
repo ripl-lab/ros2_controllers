@@ -179,6 +179,8 @@ public:
 
   void request_joint_torque_bias_capture() { joint_torque_bias_capture_requested_.store(true); }
   const Eigen::VectorXd & joint_torque_bias() const { return joint_torque_bias_; }
+  void set_z_axis_locked(bool locked) { z_axis_locked_.store(locked); }
+  bool z_axis_locked() const { return z_axis_locked_.load(); }
 
   /// Compute controller-joint-order Pinocchio torque terms for diagnostics and tests.
   bool compute_joint_torque_terms(
@@ -271,6 +273,7 @@ protected:
   Eigen::VectorXd observer_residual_;
   Eigen::VectorXd joint_torque_bias_;
   std::atomic_bool joint_torque_bias_capture_requested_{false};
+  std::atomic_bool z_axis_locked_{false};
   bool momentum_observer_initialized_ = false;
   double move_and_stay_quiet_time_ = 0.0;
   double move_and_stay_active_time_ = 0.0;

@@ -447,6 +447,7 @@ controller_interface::return_type AdmittanceRule::reset(const size_t num_joints)
   observer_residual_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
   joint_torque_bias_ = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(num_joints));
   joint_torque_bias_capture_requested_.store(false);
+  z_axis_locked_.store(parameters_.admittance.constrain_eef_z_motion);
   momentum_observer_initialized_ = false;
   move_and_stay_quiet_time_ = 0.0;
   move_and_stay_active_time_ = 0.0;
@@ -1137,6 +1138,10 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
   // Compute admittance control law in the base frame: F = M*x_ddot + D*x_dot + K*x
   Eigen::Matrix<double, 6, 1> X_ddot =
     admittance_state.mass_inv.cwiseProduct(F_base - D * X_dot - K * X);
+  if (z_axis_locked_.load())
+  {
+    X_ddot[2] = 0.0;
+  }
   if (parameters_.admittance.constrain_eef_orientation && move_and_stay_latched_)
   {
     X_ddot.head<3>().setZero();
@@ -1261,6 +1266,26 @@ bool AdmittanceRule::calculate_admittance_rule(AdmittanceState & admittance_stat
     if (constraint_success)
     {
       admittance_state.joint_vel = constrained_joint_velocity;
+    }
+  }
+  if (z_axis_locked_.load())
+  {
+    // Remove existing base-Z momentum as well as new Z acceleration. Re-solving
+    // the Cartesian velocity preserves the remaining enabled motion instead of
+    // freezing the complete joint posture.
+    Eigen::Matrix<double, 6, 1> z_locked_cartesian_velocity;
+    bool z_lock_success = joint_to_cartesian_delta(
+      admittance_state.current_joint_pos, admittance_state.joint_vel,
+      admittance_state.ft_sensor_frame, z_locked_cartesian_velocity);
+    z_locked_cartesian_velocity[2] = 0.0;
+    Eigen::VectorXd z_locked_joint_velocity;
+    z_lock_success = z_lock_success && cartesian_to_joint_delta(
+      admittance_state.current_joint_pos, z_locked_cartesian_velocity,
+      admittance_state.ft_sensor_frame, z_locked_joint_velocity);
+    success &= z_lock_success;
+    if (z_lock_success)
+    {
+      admittance_state.joint_vel = z_locked_joint_velocity;
     }
   }
   const double max_joint_velocity = parameters_.admittance.max_joint_velocity;

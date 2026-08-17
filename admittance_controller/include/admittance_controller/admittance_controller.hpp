@@ -41,6 +41,7 @@
 #include "realtime_tools/realtime_publisher.hpp"
 #include "semantic_components/force_torque_sensor.hpp"
 #include "std_srvs/srv/trigger.hpp"
+#include "std_srvs/srv/set_bool.hpp"
 
 #include "trajectory_msgs/msg/joint_trajectory.hpp"
 
@@ -142,6 +143,7 @@ protected:
     input_joint_command_subscriber_;
   rclcpp::Publisher<control_msgs::msg::AdmittanceControllerState>::SharedPtr s_publisher_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr capture_joint_torque_bias_service_;
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr lock_z_axis_service_;
 
   // admittance parameters
   std::shared_ptr<admittance_controller::ParamListener> parameter_handler_;
